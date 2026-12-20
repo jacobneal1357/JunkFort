@@ -1,8 +1,8 @@
-import { NetManager, getUrlRoomCode } from './net.js?v=3d2';
-import { GameEngine } from './engine.js?v=3d2';
-import { InputUI } from './ui.js?v=3d2';
+import { NetManager, getUrlRoomCode } from './net.js?v=3d3';
+import { GameEngine } from './engine.js?v=3d3';
+import { InputUI } from './ui.js?v=3d3';
 import { SoundFX } from './audio.js';
-import { MATCH_PHASES, WEAPONS, MSG, DASH_COOLDOWN } from './config.js?v=3d2';
+import { MATCH_PHASES, WEAPONS, MSG, DASH_COOLDOWN } from './config.js?v=3d3';
 
 const $ = (id) => document.getElementById(id);
 

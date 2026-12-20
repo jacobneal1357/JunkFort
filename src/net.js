@@ -1,11 +1,33 @@
-import { NET_PREFIX, MSG, generateRoomCode } from './config.js?v=3d2';
+import { NET_PREFIX, MSG, generateRoomCode } from './config.js?v=3d3';
+
+const TURN_USERNAME = 'e071db3e9aa76b8b2ce012bb';
+const TURN_CREDENTIAL = 'rGFdIOwIvWPYy8bU';
 
 const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:global.stun.twilio.com:3478' },
+  { urls: 'stun:stun.relay.metered.ca:80' },
+  {
+    urls: 'turn:global.relay.metered.ca:80',
+    username: TURN_USERNAME,
+    credential: TURN_CREDENTIAL,
+  },
+  {
+    urls: 'turn:global.relay.metered.ca:80?transport=tcp',
+    username: TURN_USERNAME,
+    credential: TURN_CREDENTIAL,
+  },
+  {
+    urls: 'turn:global.relay.metered.ca:443',
+    username: TURN_USERNAME,
+    credential: TURN_CREDENTIAL,
+  },
+  {
+    urls: 'turns:global.relay.metered.ca:443?transport=tcp',
+    username: TURN_USERNAME,
+    credential: TURN_CREDENTIAL,
+  },
 ];
 
 function getIceServers() {
