@@ -1,13 +1,22 @@
-import { NET_PREFIX, MSG, generateRoomCode } from './config.js?v=3d1';
+import { NET_PREFIX, MSG, generateRoomCode } from './config.js?v=3d2';
 
-const ICE_SERVERS = [
+const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:global.stun.twilio.com:3478' },
 ];
 
+function getIceServers() {
+  if (typeof window !== 'undefined' && Array.isArray(window.JUNKFORT_ICE_SERVERS) && window.JUNKFORT_ICE_SERVERS.length > 0) {
+    return window.JUNKFORT_ICE_SERVERS;
+  }
+  return DEFAULT_ICE_SERVERS;
+}
+
 const HOST_MAX_RETRIES = 5;
-const CONNECT_TIMEOUT_MS = 12000;
+const CONNECT_TIMEOUT_MS = 22000;
 const PING_INTERVAL_MS = 2000;
 const PONG_TIMEOUT_MS = 10000;
 
@@ -62,6 +71,19 @@ export class NetManager {
     this._beforeUnloadHandler = () => {
       this._cleanupResources(true);
     };
+    this._visibilityHandler = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
+        try {
+          this.peer.reconnect();
+          if (this.role === 'host' && !this.connected) {
+            this._emitStatus(`Reconnected room ${this.roomCode} — waiting...`, 'waiting');
+          }
+        } catch {
+          // Ignore transient mobile reconnect errors.
+        }
+      }
+    };
   }
 
   _emitStatus(text, kind) {
@@ -71,12 +93,18 @@ export class NetManager {
   _attachUnload() {
     if (this._unloadAttached || typeof window === 'undefined') return;
     window.addEventListener('beforeunload', this._beforeUnloadHandler);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this._visibilityHandler);
+    }
     this._unloadAttached = true;
   }
 
   _detachUnload() {
     if (!this._unloadAttached || typeof window === 'undefined') return;
     window.removeEventListener('beforeunload', this._beforeUnloadHandler);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this._visibilityHandler);
+    }
     this._unloadAttached = false;
   }
 
@@ -234,6 +262,27 @@ export class NetManager {
 
     conn.on('open', handleOpen);
 
+    // Watch underlying WebRTC ICE state for clearer mobile diagnostics
+    try {
+      const pc = conn.peerConnection;
+      if (pc && typeof pc.addEventListener === 'function') {
+        pc.addEventListener('iceconnectionstatechange', () => {
+          if (sessionId !== this._sessionId || opened) return;
+          const st = pc.iceConnectionState;
+          if (st === 'checking') {
+            this._emitStatus('Connecting directly...', 'connecting');
+          } else if (st === 'failed') {
+            const msg = 'Direct link blocked by network — try same Wi-Fi or hotspot!';
+            this._cleanupResources(false, true);
+            this._emitStatus(msg, 'error');
+            if (hooks.onFail) hooks.onFail(new Error(msg));
+          }
+        });
+      }
+    } catch {
+      // Ignore if PeerJS internal peerConnection is unavailable.
+    }
+
     conn.on('data', (raw) => {
       if (sessionId !== this._sessionId) return;
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
@@ -330,7 +379,7 @@ export class NetManager {
       try {
         peer = new window.Peer(NET_PREFIX + code.toLowerCase(), {
           debug: 1,
-          config: { iceServers: ICE_SERVERS },
+          config: { iceServers: getIceServers(), iceCandidatePoolSize: 4 },
         });
       } catch (err) {
         finishReject(err);
@@ -338,6 +387,15 @@ export class NetManager {
       }
 
       this.peer = peer;
+
+      peer.on('disconnected', () => {
+        if (sessionId !== this._sessionId || peer.destroyed) return;
+        try {
+          peer.reconnect();
+        } catch {
+          // Ignore transient signaling reconnect errors.
+        }
+      });
 
       this._connectTimer = setTimeout(() => {
         if (sessionId !== this._sessionId || settled) return;
@@ -556,7 +614,7 @@ export class NetManager {
       try {
         peer = new window.Peer({
           debug: 1,
-          config: { iceServers: ICE_SERVERS },
+          config: { iceServers: getIceServers(), iceCandidatePoolSize: 4 },
         });
       } catch (err) {
         const msg = this._formatPeerError(err, 'guest');
@@ -568,9 +626,18 @@ export class NetManager {
 
       this.peer = peer;
 
+      peer.on('disconnected', () => {
+        if (sessionId !== this._sessionId || peer.destroyed || settled) return;
+        try {
+          peer.reconnect();
+        } catch {
+          // Ignore transient reconnect errors.
+        }
+      });
+
       this._connectTimer = setTimeout(() => {
         if (sessionId !== this._sessionId || settled) return;
-        const msg = 'Room timed out — check the 4 letters or your network!';
+        const msg = 'Timed out — make sure the Host tab stays open (or try same Wi-Fi)!';
         this._cleanupResources(false, true);
         this._emitStatus(msg, 'error');
         finishReject(new Error(msg));

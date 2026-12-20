@@ -1,8 +1,8 @@
-import { NetManager, getUrlRoomCode } from './net.js?v=3d1';
-import { GameEngine } from './engine.js?v=3d1';
-import { InputUI } from './ui.js?v=3d1';
+import { NetManager, getUrlRoomCode } from './net.js?v=3d2';
+import { GameEngine } from './engine.js?v=3d2';
+import { InputUI } from './ui.js?v=3d2';
 import { SoundFX } from './audio.js';
-import { MATCH_PHASES, WEAPONS, MSG, DASH_COOLDOWN } from './config.js?v=3d1';
+import { MATCH_PHASES, WEAPONS, MSG, DASH_COOLDOWN } from './config.js?v=3d2';
 
 const $ = (id) => document.getElementById(id);
 
@@ -362,10 +362,12 @@ const net = new NetManager({
     if (role === 'host') {
       setStatusPill(hostStatus, 'Opponent joined! Starting match...', 'ok');
       const seed = Math.floor(Math.random() * 1e9);
+      window.__lastHostSeed = seed;
       net.send(MSG.START_MATCH, { seed });
       startMultiMatch('host', seed);
     } else {
-      setStatusPill(joinStatus, 'Connected! Waiting for host...', 'ok');
+      setStatusPill(joinStatus, 'Connected! Starting match...', 'ok');
+      net.send(MSG.READY, {});
     }
   },
   onDisconnected: (reason) => {
@@ -382,8 +384,15 @@ const net = new NetManager({
     if (!packet || typeof packet !== 'object') return;
     const { type } = packet;
 
+    if (type === MSG.READY && localRole === 'host') {
+      const seed = window.__lastHostSeed || Math.floor(Math.random() * 1e9);
+      net.send(MSG.START_MATCH, { seed });
+      if (currentMode !== 'multi') startMultiMatch('host', seed);
+      return;
+    }
+
     if (type === MSG.START_MATCH) {
-      if (localRole === 'guest') {
+      if (localRole === 'guest' && currentMode !== 'multi') {
         startMultiMatch('guest', packet.seed ?? Date.now());
       }
       return;
