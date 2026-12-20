@@ -46,8 +46,8 @@ import {
   isTileOnIsland,
   isTileOnBridge,
   isTileWalkableBase,
-} from './config.js';
-import { createVoxelTextures } from './textures.js';
+} from './config.js?v=3d1';
+import { createVoxelTextures } from './textures.js?v=3d1';
 
 const PLAYER_HALF = 0.34;
 const PLAYER_HEIGHT = 1.42;

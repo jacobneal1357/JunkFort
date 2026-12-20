@@ -1,4 +1,4 @@
-import { NET_PREFIX, MSG, generateRoomCode } from './config.js';
+import { NET_PREFIX, MSG, generateRoomCode } from './config.js?v=3d1';
 
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },

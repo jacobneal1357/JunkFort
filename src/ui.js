@@ -1,6 +1,6 @@
 // Responsive multi-touch mobile controls + desktop keyboard fallback for Junk Fort: Chicken Heist.
 
-import { BLOCK_LIST, BLOCKS, WEAPONS, MATCH_PHASES } from './config.js';
+import { BLOCK_LIST, BLOCKS, WEAPONS, MATCH_PHASES } from './config.js?v=3d1';
 
 const JOY_MAX_RADIUS = 52;
 const JOY_DEADZONE = 0.1;
