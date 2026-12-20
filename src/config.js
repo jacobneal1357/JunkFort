@@ -41,6 +41,9 @@ export const DASH_SPEED = 520;
 export const DASH_DURATION = 0.16;
 export const DASH_COOLDOWN = 2.2;
 export const RESPAWN_TIME = 1.2;
+export const MAX_BUILD_HEIGHT = 3; // Stack Minecraft-style blocks up to 3 high!
+export const GRAVITY = 28; // units/s^2 (1 unit = 1 voxel block)
+export const JUMP_VELOCITY = 10.6; // bouncy Fortnite/Minecraft hop
 
 export const NET_PREFIX = 'junkfort-';
 export const NET_SYNC_HZ = 20;

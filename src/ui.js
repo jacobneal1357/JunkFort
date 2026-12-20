@@ -90,6 +90,50 @@ function injectStyles() {
 }
 
 /* Left thumb floating joystick zone */
+.jf-ui-root .jf-btn-jump {
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  background: linear-gradient(180deg, #7cf5b6 0%, #2dd4bf 100%);
+  border: 3.5px solid #1b1f3b;
+  box-shadow: 0 4px 0 #1b1f3b;
+  color: #1b1f3b;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-weight: 900;
+  font-size: 10px;
+  gap: 1px;
+  pointer-events: auto;
+  touch-action: none;
+  cursor: pointer;
+}
+.jf-ui-root .jf-btn-jump.is-pressed {
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 #1b1f3b;
+}
+.jf-ui-root .jf-btn-jump svg {
+  width: 24px;
+  height: 24px;
+}
+.jf-ui-root .jf-ui-brawl-panel .jf-btn-jump {
+  position: absolute;
+  right: 6px;
+  bottom: 106px;
+  width: 58px;
+  height: 58px;
+  margin: 0;
+  z-index: 27;
+}
+@media (max-width: 820px), (max-height: 460px) {
+  .jf-ui-root .jf-ui-brawl-panel .jf-btn-jump {
+    right: 6px;
+    bottom: 104px;
+    width: 54px;
+    height: 54px;
+  }
+}
 .jf-ui-root .jf-ui-left-zone {
   position: fixed;
   left: 0;
@@ -523,6 +567,7 @@ export class InputUI {
     onRemoveAction,
     onFire,
     onDash,
+    onJump,
   } = {}) {
     this.root = root || (typeof document !== 'undefined' ? document.getElementById('game-controls') : null);
     this._onBlockSelect = onBlockSelect || null;
@@ -530,6 +575,7 @@ export class InputUI {
     this._onRemoveToggle = onRemoveToggle || onRemoveAction || null;
     this._onFire = onFire || null;
     this._onDash = onDash || null;
+    this._onJump = onJump || null;
 
     this._phase = MATCH_PHASES.LOBBY;
     this._selectedBlock = BLOCK_LIST[0] || 'cardboard';
@@ -594,7 +640,16 @@ export class InputUI {
     joyBase.appendChild(joyKnob);
     leftZone.appendChild(joyBase);
 
-    // BUILD panel (block selector + BUILD / DIG buttons)
+    const makeJumpBtn = () => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'jf-action-btn jf-btn-jump';
+      btn.setAttribute('aria-label', 'Jump');
+      btn.innerHTML = `<svg viewBox="0 0 28 28" aria-hidden="true"><path d="M14 5l8 9h-5v9h-6v-9H6l8-9z" fill="#fff" stroke="#1b1f3b" stroke-width="2.4" stroke-linejoin="round"/></svg><span>JUMP</span>`;
+      return btn;
+    };
+
+    // BUILD panel (block selector + BUILD / DIG / JUMP buttons)
     const buildPanel = document.createElement('div');
     buildPanel.className = 'jf-ui-build-panel hidden';
 
@@ -621,6 +676,8 @@ export class InputUI {
     const buildActions = document.createElement('div');
     buildActions.className = 'jf-ui-build-actions';
 
+    const buildJumpBtn = makeJumpBtn();
+
     const digBtn = document.createElement('button');
     digBtn.type = 'button';
     digBtn.className = 'jf-action-btn jf-btn-dig';
@@ -633,14 +690,17 @@ export class InputUI {
     buildBtn.setAttribute('aria-label', 'Build block');
     buildBtn.innerHTML = `${ICON_BUILD}<span class="jf-build-label">BUILD</span>`;
 
+    buildActions.appendChild(buildJumpBtn);
     buildActions.appendChild(digBtn);
     buildActions.appendChild(buildBtn);
     buildPanel.appendChild(blockBar);
     buildPanel.appendChild(buildActions);
 
-    // BRAWL / REVEAL panel (FIRE + DASH)
+    // BRAWL / REVEAL panel (JUMP + DASH + FIRE)
     const brawlPanel = document.createElement('div');
     brawlPanel.className = 'jf-ui-brawl-panel hidden';
+
+    const brawlJumpBtn = makeJumpBtn();
 
     const dashBtn = document.createElement('button');
     dashBtn.type = 'button';
@@ -668,6 +728,7 @@ export class InputUI {
     fireBtn.appendChild(fireLabel);
     fireBtn.appendChild(fireWeapon);
 
+    brawlPanel.appendChild(brawlJumpBtn);
     brawlPanel.appendChild(dashBtn);
     brawlPanel.appendChild(fireBtn);
 
@@ -683,10 +744,12 @@ export class InputUI {
       joyKnob,
       buildPanel,
       blockBar,
+      buildJumpBtn,
       digBtn,
       buildBtn,
       buildLabel: buildBtn.querySelector('.jf-build-label'),
       brawlPanel,
+      brawlJumpBtn,
       dashBtn,
       dashCd,
       fireBtn,
@@ -828,9 +891,15 @@ export class InputUI {
       this._onRemoveToggle?.();
     });
 
-    // --- Dash button ---
+    // --- Dash & Jump buttons ---
     this._bindTapButton(dashBtn, () => {
       this._onDash?.();
+    });
+    this._bindTapButton(this._dom.buildJumpBtn, () => {
+      this._onJump?.();
+    });
+    this._bindTapButton(this._dom.brawlJumpBtn, () => {
+      this._onJump?.();
     });
 
     // --- Holdable FIRE button (multi-touch safe) ---
@@ -980,7 +1049,11 @@ export class InputUI {
         }
         return;
       }
-      if ((code === 'Space' || code === 'KeyJ') && !e.repeat) {
+      if (code === 'Space' && !e.repeat) {
+        this._onJump?.();
+        return;
+      }
+      if ((code === 'KeyF' || code === 'KeyJ' || code === 'Enter') && !e.repeat) {
         this._onBuildAction?.();
         return;
       }
@@ -989,15 +1062,19 @@ export class InputUI {
         this._onRemoveToggle?.();
         return;
       }
-    } else if (this._phase === MATCH_PHASES.BRAWL) {
-      if (code === 'Space' || code === 'KeyJ') {
+    } else if (this._phase === MATCH_PHASES.BRAWL || this._phase === MATCH_PHASES.REVEAL) {
+      if (code === 'Space' && !e.repeat) {
+        this._onJump?.();
+        return;
+      }
+      if (code === 'KeyF' || code === 'KeyJ') {
         this._keyFireHeld = true;
-        if (!e.repeat) {
+        if (!e.repeat && this._phase === MATCH_PHASES.BRAWL) {
           this._onFire?.();
         }
         return;
       }
-      if ((code === 'ShiftLeft' || code === 'ShiftRight' || code === 'KeyK' || code === 'KeyE') && !e.repeat) {
+      if ((code === 'ShiftLeft' || code === 'ShiftRight' || code === 'KeyK') && !e.repeat && this._phase === MATCH_PHASES.BRAWL) {
         this._onDash?.();
         return;
       }
@@ -1007,8 +1084,8 @@ export class InputUI {
   _handleKeyUp(e) {
     const code = e.code;
     this._keys.delete(code);
-    if (code === 'Space' || code === 'KeyJ') {
-      if (!this._keys.has('Space') && !this._keys.has('KeyJ')) {
+    if (code === 'KeyF' || code === 'KeyJ') {
+      if (!this._keys.has('KeyF') && !this._keys.has('KeyJ')) {
         this._keyFireHeld = false;
       }
     }
@@ -1114,6 +1191,13 @@ export class InputUI {
       y /= len;
     }
     return { x, y };
+  }
+
+  getCameraTurn() {
+    let turn = 0;
+    if (this._keys.has('KeyQ')) turn += 1;
+    if (this._keys.has('KeyE')) turn -= 1;
+    return turn;
   }
 
   getAimVector() {

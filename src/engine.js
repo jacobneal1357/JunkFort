@@ -1,11 +1,16 @@
+// 3D "Minecraft meets Fortnite" Game Engine for Junk Fort: Chicken Heist.
+// Built with Three.js (zero build step, loaded via ES module importmap in index.html).
+
+import * as THREE from 'three';
 import {
   TILE_SIZE,
   ISLAND_COLS,
   ISLAND_ROWS,
   BRIDGE_COLS,
-  BRIDGE_ROWS,
   BRIDGE_ROW_START,
   BRIDGE_ROW_END,
+  TOTAL_COLS,
+  TOTAL_ROWS,
   WORLD_WIDTH,
   WORLD_HEIGHT,
   MATCH_PHASES,
@@ -20,12 +25,14 @@ import {
   CRATE_SPAWN_INTERVAL,
   MUTATOR_INTERVAL,
   MUTATOR_DURATION,
-  PLAYER_RADIUS,
   PLAYER_BASE_SPEED,
   DASH_SPEED,
   DASH_DURATION,
   DASH_COOLDOWN,
   RESPAWN_TIME,
+  MAX_BUILD_HEIGHT,
+  GRAVITY,
+  JUMP_VELOCITY,
   NET_SYNC_HZ,
   MSG,
   BLOCK_LIST,
@@ -34,77 +41,373 @@ import {
   WEAPONS,
   MUTATORS,
   clamp,
-  gridToWorld,
-  worldToGrid,
-  isTileOnIsland,
-  isTileWalkableBase,
   getPedestalTile,
   getSpawnPos,
+  isTileOnIsland,
+  isTileOnBridge,
+  isTileWalkableBase,
 } from './config.js';
+import { createVoxelTextures } from './textures.js';
 
-const INK = '#1b1f3b';
-const FONT_STACK = "'Fredoka', 'Trebuchet MS', 'Arial Rounded MT Bold', system-ui, sans-serif";
-const TEAM_COLORS = [
-  { body: '#3b82f6', dark: '#1d4ed8', light: '#93c5fd', accent: '#fde047', label: 'BLUE' },
-  { body: '#ff6b4a', dark: '#d63e22', light: '#ffb39e', accent: '#fef08a', label: 'CORAL' },
-];
-const SPECIAL_WEAPONS = WEAPON_LIST.filter((w) => w !== 'plunger');
+const PLAYER_HALF = 0.34;
+const PLAYER_HEIGHT = 1.42;
+const BRIDGE_CENTER_X = ISLAND_COLS + BRIDGE_COLS * 0.5;
+const BRIDGE_CENTER_Z = (BRIDGE_ROW_START + BRIDGE_ROW_END + 1) * 0.5;
+const WORLD_CENTER_X = TOTAL_COLS * 0.5;
+const WORLD_CENTER_Z = TOTAL_ROWS * 0.5;
+const CFG_SPEED_SCALE = 1 / TILE_SIZE; // Convert px/s constants to 3D block/s units
 
-function tileKey(col, row) {
-  return `${col},${row}`;
+function bKey(col, row, level = 0) {
+  return `${col},${row},${level}`;
 }
 
-function dist(ax, ay, bx, by) {
-  return Math.hypot(bx - ax, by - ay);
+function dist2(ax, az, bx, bz) {
+  return Math.hypot(bx - ax, bz - az);
 }
 
-function normalizeAngle(a) {
+function normAngle(a) {
   while (a > Math.PI) a -= Math.PI * 2;
   while (a < -Math.PI) a += Math.PI * 2;
   return a;
 }
 
-function lerp(a, b, t) {
-  return a + (b - a) * t;
+function createMaterial(map, opts = {}) {
+  return new THREE.MeshStandardMaterial({
+    map,
+    roughness: 0.78,
+    metalness: 0.04,
+    ...opts,
+  });
 }
 
-function easeOutCubic(t) {
-  return 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+// ---------------------------------------------------------------------------
+// 3D Model Builders (Voxel-Cartoon "Minecraft meets Fortnite" Style)
+// ---------------------------------------------------------------------------
+
+function buildHeroRig(teamColor, accentColor, isRight) {
+  const root = new THREE.Group();
+
+  // Ground shadow disc (sticks to floor underneath player when jumping!)
+  const shadowGeo = new THREE.CircleGeometry(0.42, 16);
+  const shadowMat = new THREE.MeshBasicMaterial({
+    color: 0x1b1f3b,
+    transparent: true,
+    opacity: 0.3,
+    depthWrite: false,
+  });
+  const shadow = new THREE.Mesh(shadowGeo, shadowMat);
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.y = 0.03;
+
+  const body = new THREE.Group();
+  root.add(body);
+
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xffddb5, roughness: 0.65 });
+  const shirtMat = new THREE.MeshStandardMaterial({ color: teamColor, roughness: 0.55 });
+  const pantsMat = new THREE.MeshStandardMaterial({ color: 0x2a3154, roughness: 0.75 });
+  const accMat = new THREE.MeshStandardMaterial({ color: accentColor, roughness: 0.5 });
+  const whiteMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.25 });
+  const blackMat = new THREE.MeshStandardMaterial({ color: 0x11131f, roughness: 0.2 });
+
+  // Legs (pivot at hip y = 0.45)
+  const legGeo = new THREE.BoxGeometry(0.2, 0.45, 0.22);
+  const legL = new THREE.Mesh(legGeo, pantsMat);
+  legL.position.set(-0.12, -0.225, 0);
+  legL.castShadow = true;
+  const legLPivot = new THREE.Group();
+  legLPivot.position.set(0, 0.45, 0);
+  legLPivot.add(legL);
+  body.add(legLPivot);
+
+  const legR = new THREE.Mesh(legGeo, pantsMat);
+  legR.position.set(0.12, -0.225, 0);
+  legR.castShadow = true;
+  const legRPivot = new THREE.Group();
+  legRPivot.position.set(0, 0.45, 0);
+  legRPivot.add(legR);
+  body.add(legRPivot);
+
+  // Torso (Fortnite hoodie vibe!)
+  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.52, 0.34), shirtMat);
+  torso.position.y = 0.71;
+  torso.castShadow = true;
+  torso.receiveShadow = true;
+  body.add(torso);
+
+  // Backpack (chunky Minecraft/Fortnite pack on back, -Z is back when facing +Z)
+  const pack = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.36, 0.16), accMat);
+  pack.position.set(0, 0.72, -0.24);
+  pack.castShadow = true;
+  body.add(pack);
+
+  // Arms
+  const armGeo = new THREE.BoxGeometry(0.17, 0.44, 0.19);
+  const armLPivot = new THREE.Group();
+  armLPivot.position.set(-0.34, 0.9, 0);
+  const armL = new THREE.Mesh(armGeo, shirtMat);
+  armL.position.y = -0.18;
+  armL.castShadow = true;
+  armLPivot.add(armL);
+  body.add(armLPivot);
+
+  const armRPivot = new THREE.Group();
+  armRPivot.position.set(0.34, 0.9, 0);
+  const armR = new THREE.Mesh(armGeo, shirtMat);
+  armR.position.y = -0.18;
+  armR.castShadow = true;
+  armRPivot.add(armR);
+
+  // Held weapon socket inside right hand
+  const weaponSocket = new THREE.Group();
+  weaponSocket.position.set(0.02, -0.32, 0.24);
+  armRPivot.add(weaponSocket);
+  body.add(armRPivot);
+
+  // Head pivot (scales 3x on Big-Head Ray!)
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 0.97, 0);
+  const headBox = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.46, 0.46), skinMat);
+  headBox.position.y = 0.23;
+  headBox.castShadow = true;
+  headPivot.add(headBox);
+
+  // Team cap/plunger hat band
+  const headband = new THREE.Mesh(new THREE.BoxGeometry(0.51, 0.1, 0.49), accMat);
+  headband.position.y = 0.4;
+  headband.castShadow = true;
+  headPivot.add(headband);
+  const brim = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.06, 0.22), accMat);
+  brim.position.set(0, 0.37, 0.3);
+  headPivot.add(brim);
+
+  // Giant goofy googly eyes on front (+Z)
+  const eyeGeo = new THREE.BoxGeometry(0.14, 0.15, 0.06);
+  const pupilGeo = new THREE.BoxGeometry(0.06, 0.07, 0.04);
+  const eyeL = new THREE.Mesh(eyeGeo, whiteMat);
+  eyeL.position.set(-0.11, 0.24, 0.24);
+  const eyeR = new THREE.Mesh(eyeGeo, whiteMat);
+  eyeR.position.set(0.11, 0.24, 0.24);
+  const pupilL = new THREE.Mesh(pupilGeo, blackMat);
+  pupilL.position.set(-0.11, 0.24, 0.27);
+  const pupilR = new THREE.Mesh(pupilGeo, blackMat);
+  pupilR.position.set(0.12, 0.23, 0.27);
+  headPivot.add(eyeL, eyeR, pupilL, pupilR);
+
+  // Cheeky smile
+  const mouth = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.045, 0.04), blackMat);
+  mouth.position.set(0, 0.1, 0.24);
+  headPivot.add(mouth);
+
+  body.add(headPivot);
+
+  // Held weapon models
+  const weaponModels = {};
+  const makePlungerModel = () => {
+    const g = new THREE.Group();
+    const stick = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.035, 0.035, 0.56, 8),
+      new THREE.MeshStandardMaterial({ color: 0xc28a4b })
+    );
+    stick.rotation.x = Math.PI / 2;
+    stick.position.z = 0.2;
+    const cup = new THREE.Mesh(
+      new THREE.ConeGeometry(0.14, 0.2, 10),
+      new THREE.MeshStandardMaterial({ color: 0xff4d6d, roughness: 0.3 })
+    );
+    cup.rotation.x = -Math.PI / 2;
+    cup.position.z = 0.5;
+    g.add(stick, cup);
+    return g;
+  };
+  const makeTornadoModel = () => {
+    const g = new THREE.Group();
+    const bodyM = new THREE.Mesh(
+      new THREE.BoxGeometry(0.22, 0.22, 0.42),
+      new THREE.MeshStandardMaterial({ color: 0x4cc9f0 })
+    );
+    bodyM.position.z = 0.14;
+    const nozzle = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.16, 0.09, 0.32, 10),
+      new THREE.MeshStandardMaterial({ color: 0x1b1f3b })
+    );
+    nozzle.rotation.x = Math.PI / 2;
+    nozzle.position.z = 0.45;
+    g.add(bodyM, nozzle);
+    return g;
+  };
+  const makeBananaModel = () => {
+    const g = new THREE.Group();
+    const tube = new THREE.Mesh(
+      new THREE.BoxGeometry(0.2, 0.2, 0.46),
+      new THREE.MeshStandardMaterial({ color: 0xffe047 })
+    );
+    tube.position.z = 0.2;
+    const tip = new THREE.Mesh(
+      new THREE.BoxGeometry(0.24, 0.24, 0.12),
+      new THREE.MeshStandardMaterial({ color: 0x6b421f })
+    );
+    tip.position.z = 0.45;
+    g.add(tube, tip);
+    return g;
+  };
+  const makeMalletModel = () => {
+    const g = new THREE.Group();
+    const handle = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.045, 0.045, 0.85, 8),
+      new THREE.MeshStandardMaterial({ color: 0xd49a5a })
+    );
+    handle.position.set(0, 0.32, 0.15);
+    handle.rotation.x = 0.45;
+    const head = new THREE.Mesh(
+      new THREE.BoxGeometry(0.36, 0.36, 0.56),
+      new THREE.MeshStandardMaterial({ color: 0xff6b9d, roughness: 0.4 })
+    );
+    head.position.set(0, 0.72, 0.36);
+    g.add(handle, head);
+    return g;
+  };
+  const makeBigHeadModel = () => {
+    const g = new THREE.Group();
+    const gun = new THREE.Mesh(
+      new THREE.BoxGeometry(0.18, 0.22, 0.48),
+      new THREE.MeshStandardMaterial({ color: 0x9b5de5 })
+    );
+    gun.position.z = 0.2;
+    const orb = new THREE.Mesh(
+      new THREE.SphereGeometry(0.11, 10, 10),
+      new THREE.MeshStandardMaterial({ color: 0xf72585, emissive: 0xf72585, emissiveIntensity: 0.9 })
+    );
+    orb.position.z = 0.48;
+    g.add(gun, orb);
+    return g;
+  };
+
+  weaponModels.plunger = makePlungerModel();
+  weaponModels.tornado = makeTornadoModel();
+  weaponModels.banana = makeBananaModel();
+  weaponModels.mallet = makeMalletModel();
+  weaponModels.bighead = makeBigHeadModel();
+  Object.values(weaponModels).forEach((m) => {
+    m.visible = false;
+    weaponSocket.add(m);
+  });
+  weaponModels.plunger.visible = true;
+
+  // Dizzy star ring (visible when slipped on banana!)
+  const dizzyRing = new THREE.Group();
+  dizzyRing.position.y = 1.65;
+  for (let i = 0; i < 3; i++) {
+    const st = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.11),
+      new THREE.MeshBasicMaterial({ color: 0xffe047 })
+    );
+    const ang = (i / 3) * Math.PI * 2;
+    st.position.set(Math.cos(ang) * 0.38, 0, Math.sin(ang) * 0.38);
+    dizzyRing.add(st);
+  }
+  dizzyRing.visible = false;
+  root.add(dizzyRing);
+
+  // Chicken carry socket on top of head
+  const chickenMount = new THREE.Group();
+  chickenMount.position.set(0, 1.56, 0);
+  root.add(chickenMount);
+
+  root.rotation.y = isRight ? -Math.PI / 2 : Math.PI / 2;
+
+  return {
+    root,
+    body,
+    shadow,
+    legLPivot,
+    legRPivot,
+    armLPivot,
+    armRPivot,
+    headPivot,
+    weaponSocket,
+    weaponModels,
+    dizzyRing,
+    chickenMount,
+  };
 }
 
-function easeOutBack(t) {
-  const x = clamp(t, 0, 1);
-  const c1 = 1.70158;
-  const c3 = c1 + 1;
-  return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+function buildRubberChickenMesh() {
+  const g = new THREE.Group();
+  const yellow = new THREE.MeshStandardMaterial({
+    color: 0xffe033,
+    roughness: 0.32,
+    metalness: 0.12,
+    emissive: 0xffaa00,
+    emissiveIntensity: 0.18,
+  });
+  const red = new THREE.MeshStandardMaterial({ color: 0xff3b5c, roughness: 0.45 });
+  const orange = new THREE.MeshStandardMaterial({ color: 0xff7b29, roughness: 0.4 });
+  const white = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const black = new THREE.MeshBasicMaterial({ color: 0x11131f });
+
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.48, 0.42), yellow);
+  body.position.y = 0.36;
+  body.castShadow = true;
+  g.add(body);
+
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.36, 0.36), yellow);
+  head.position.set(0, 0.74, 0.04);
+  head.castShadow = true;
+  g.add(head);
+
+  const comb = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.16, 0.24), red);
+  comb.position.set(0, 0.96, 0.04);
+  g.add(comb);
+
+  const beak = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.1, 0.2), orange);
+  beak.position.set(0, 0.72, 0.26);
+  g.add(beak);
+
+  const wattle = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.12, 0.08), red);
+  wattle.position.set(0, 0.62, 0.24);
+  g.add(wattle);
+
+  // Bulging rubber chicken eyes
+  const eL = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.11, 0.05), white);
+  eL.position.set(-0.1, 0.79, 0.22);
+  const eR = eL.clone();
+  eR.position.x = 0.1;
+  const pL = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.03), black);
+  pL.position.set(-0.1, 0.79, 0.245);
+  const pR = pL.clone();
+  pR.position.x = 0.1;
+  g.add(eL, eR, pL, pR);
+
+  // Little feet
+  const fL = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.1, 0.2), orange);
+  fL.position.set(-0.12, 0.07, 0.05);
+  const fR = fL.clone();
+  fR.position.x = 0.12;
+  g.add(fL, fR);
+
+  // Tiny wings
+  const wL = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.22, 0.24), yellow);
+  wL.position.set(-0.26, 0.36, -0.02);
+  const wR = wL.clone();
+  wR.position.x = 0.26;
+  g.add(wL, wR);
+
+  return g;
 }
 
-function roundRectPath(ctx, x, y, w, h, r) {
-  const rad = Math.min(r, w * 0.5, h * 0.5);
-  ctx.beginPath();
-  ctx.moveTo(x + rad, y);
-  ctx.lineTo(x + w - rad, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
-  ctx.lineTo(x + w, y + h - rad);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
-  ctx.lineTo(x + rad, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
-  ctx.lineTo(x, y + rad);
-  ctx.quadraticCurveTo(x, y, x + rad, y);
-  ctx.closePath();
-}
+// ---------------------------------------------------------------------------
+// Main 3D Game Engine
+// ---------------------------------------------------------------------------
 
 export class GameEngine {
   constructor({ canvas, sfx, onNetSend, onHudUpdate, onGameOver, onPhaseChange } = {}) {
-    this.canvas = canvas || null;
-    this.ctx = this.canvas ? this.canvas.getContext('2d') : null;
+    this.canvas = canvas;
     this.sfx = sfx || null;
     this.onNetSend = typeof onNetSend === 'function' ? onNetSend : () => {};
     this.onHudUpdate = typeof onHudUpdate === 'function' ? onHudUpdate : () => {};
     this.onGameOver = typeof onGameOver === 'function' ? onGameOver : () => {};
     this.onPhaseChange = typeof onPhaseChange === 'function' ? onPhaseChange : () => {};
 
-    // Public state
     this.mode = 'solo';
     this.phase = MATCH_PHASES.LOBBY;
     this.localSide = 0;
@@ -112,1847 +415,1540 @@ export class GameEngine {
     this.selectedBlock = BLOCK_LIST[0] || 'cardboard';
     this.removeMode = false;
 
-    // Loop & timing
-    this._rafId = 0;
-    this._running = false;
-    this._lastTs = 0;
     this.elapsed = 0;
+    this.matchElapsed = 0;
     this.timeLeft = 0;
-    this.phaseElapsed = 0;
-    this.hitstopTimer = 0;
+    this.phaseDuration = BUILD_DURATION;
+    this.shrinkLevel = 0;
+    this.shrinkWarn = false;
+    this.activeMutator = null;
+    this.mutatorTimeLeft = 0;
+    this.nextMutatorTimer = MUTATOR_INTERVAL;
+    this.scrapTimer = SCRAP_SPAWN_INTERVAL;
+    this.crateTimer = CRATE_SPAWN_INTERVAL;
     this.netSyncTimer = 0;
     this.hudTimer = 0;
-    this.lastBeepSec = -1;
-
-    // Viewport / DPR
-    this.viewW = 1;
-    this.viewH = 1;
-    this.dpr = 1;
-
-    // Camera state
-    this.camX = WORLD_WIDTH * 0.5;
-    this.camY = WORLD_HEIGHT * 0.5;
-    this.camScale = 1;
+    this.countdownLastSec = 0;
     this.shakeTime = 0;
-    this.shakeMag = 0;
-    this.fogProgress = 1; // 1 = thick fog over opponent, 0 = fully clear
-    this.bridgeSlam = 1;  // 0..1 reveal slam
+    this.shakePower = 0;
+    this.hitstopTimer = 0;
 
-    // Input state
+    // Input state from InputUI / main.js
     this.input = {
       moveX: 0,
       moveY: 0,
-      aimX: 0,
-      aimY: 0,
-      aimActive: false,
+      camTurn: 0,
       fireHeld: false,
     };
+    this.camYaw = Math.PI / 2; // Host looks toward right (+X)
+    this.camPitch = 0.42; // Nice elevated Fortnite/Minecraft action angle
+    this.camPos = new THREE.Vector3(WORLD_CENTER_X, 18, WORLD_CENTER_Z + 20);
+    this.camLook = new THREE.Vector3(WORLD_CENTER_X, 0, WORLD_CENTER_Z);
 
-    // World entities
-    this.blocks = new Map();
+    // Simulation state
+    this.players = [this._createPlayerState(0), this._createPlayerState(1)];
+    this.blocks = new Map(); // key "col,row,level" -> { key, col, row, level, type, owner, hp, maxHp, trapState, trapTimer, mesh }
     this.scrapItems = [];
     this.crates = [];
     this.projectiles = [];
     this.peels = [];
-    this.windCones = [];
-    this.malletSwings = [];
     this.particles = [];
-    this.floatingTexts = [];
+    this.popTexts = [];
     this.chickens = [];
-    this.players = [];
-    this.clouds = this._createClouds();
-
-    // Timers & counters
+    this.fallingTiles = [];
     this._nextEntityId = 1;
-    this.scrapSpawnTimer = SCRAP_SPAWN_INTERVAL;
-    this.crateSpawnTimer = 5.0; // First crate drops quickly after brawl starts
-    this.mutatorTimer = MUTATOR_INTERVAL * 0.7;
-    this.activeMutator = null;
-    this.lastMutatorId = null;
-    this.shrinkLevel = 0;
-    this.shrinkWarn = false;
-    this.shrinkWarnTimer = 0;
-    this.pendingShrinkTarget = 0;
+    this._lastWinnerSent = false;
 
-    // Bot AI state
-    this.botState = {
-      plan: [],
-      thinkTimer: 0,
-      targetX: 0,
-      targetY: 0,
-      wanderAngle: 0,
-      actionCooldown: 0,
-      buildPause: 0,
+    // Three.js scene setup
+    this._initThree();
+    this._buildSkyAndClouds();
+    this._buildTerrain();
+    this._buildStormWall();
+    this._buildPlayersAndChickens();
+    this._buildGhostPreview();
+    this._buildPopLayer();
+
+    this._rafId = null;
+    this._lastFrameTime = 0;
+    this._boundLoop = (ts) => this._loop(ts);
+
+    this._raycaster = new THREE.Raycaster();
+    this._ndc = new THREE.Vector2();
+
+    this.resize();
+    this.returnToLobby();
+  }
+
+  _initThree() {
+    this.renderer = new THREE.WebGLRenderer({
+      canvas: this.canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x52c4ff);
+    this.scene.fog = new THREE.FogExp2(0x7dd5ff, 0.0115);
+
+    this.camera = new THREE.PerspectiveCamera(58, 16 / 9, 0.1, 180);
+
+    // Bright Saturday-morning Fortnite/Minecraft sunlit lighting
+    this.hemiLight = new THREE.HemisphereLight(0xcff6ff, 0x6c8a47, 1.05);
+    this.scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xfff5d6, 1.55);
+    this.sunLight.position.set(WORLD_CENTER_X - 16, 30, WORLD_CENTER_Z + 18);
+    this.sunLight.castShadow = true;
+    this.sunLight.shadow.mapSize.set(1024, 1024);
+    this.sunLight.shadow.camera.near = 4;
+    this.sunLight.shadow.camera.far = 75;
+    this.sunLight.shadow.camera.left = -24;
+    this.sunLight.shadow.camera.right = 24;
+    this.sunLight.shadow.camera.top = 18;
+    this.sunLight.shadow.camera.bottom = -18;
+    this.sunLight.shadow.bias = -0.0005;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
+    this.sunLight.target.position.set(WORLD_CENTER_X, 0, WORLD_CENTER_Z);
+
+    // Subtle rim light for cartoon silhouette pop
+    const rim = new THREE.DirectionalLight(0x90e0ef, 0.45);
+    rim.position.set(WORLD_CENTER_X + 20, 12, WORLD_CENTER_Z - 18);
+    this.scene.add(rim);
+
+    this.textures = createVoxelTextures();
+
+    // Shared materials & geometries
+    this.grassTopMat = createMaterial(this.textures.grassTop);
+    this.iceTopMat = createMaterial(this.textures.iceTop, { roughness: 0.15, metalness: 0.12 });
+    this.grassSideMat = createMaterial(this.textures.grassSide);
+    this.dirtMat = createMaterial(this.textures.dirt);
+    this.stoneMat = createMaterial(this.textures.stone);
+    this.bridgeMat = createMaterial(this.textures.woodBridge);
+    this.pedestalMat = createMaterial(this.textures.pedestal, {
+      emissive: 0xffb703,
+      emissiveIntensity: 0.25,
+    });
+    this.warnTopMat = new THREE.MeshStandardMaterial({
+      color: 0xff5252,
+      emissive: 0xd90429,
+      emissiveIntensity: 0.35,
+      roughness: 0.5,
+    });
+
+    this.blockMats = {
+      cardboard: createMaterial(this.textures.cardboard),
+      fridge: createMaterial(this.textures.fridge, { roughness: 0.32, metalness: 0.35 }),
+      mattress: createMaterial(this.textures.mattress, { roughness: 0.65 }),
+      trapdoorOwner: createMaterial(this.textures.trapdoorOwner),
+      trapdoorEnemy: this.grassTopMat,
+      slime: createMaterial(this.textures.slime, {
+        transparent: true,
+        opacity: 0.86,
+        roughness: 0.18,
+      }),
+      springTop: createMaterial(this.textures.springTop),
+      crate: createMaterial(this.textures.crate, {
+        emissive: 0x7c3aed,
+        emissiveIntensity: 0.22,
+      }),
     };
 
-    // Game-over metadata
-    this.winnerSide = -1;
-    this.gameOverReason = '';
-    this._gameOverEmitted = false;
+    this.blockGeo = new THREE.BoxGeometry(0.99, 0.99, 0.99);
+    this.unitGeo = new THREE.BoxGeometry(1, 1, 1);
+  }
 
-    // Initialize baseline world for lobby backdrop
-    this._resetEntities();
-    this.resize();
+  _buildSkyAndClouds() {
+    // Glowing blocky voxel sun high in the sky
+    const sun = new THREE.Mesh(
+      new THREE.BoxGeometry(5.5, 5.5, 5.5),
+      new THREE.MeshBasicMaterial({ color: 0xfff3a1 })
+    );
+    sun.position.set(WORLD_CENTER_X - 24, 28, -32);
+    this.scene.add(sun);
+
+    // Floating voxel clouds (Minecraft style!)
+    this.cloudGroup = new THREE.Group();
+    const cloudMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.95,
+      emissive: 0xe6f7ff,
+      emissiveIntensity: 0.22,
+    });
+    this.clouds = [];
+    for (let i = 0; i < 18; i++) {
+      const c = new THREE.Group();
+      const blocks = 2 + Math.floor(Math.random() * 3);
+      for (let b = 0; b < blocks; b++) {
+        const w = 2.6 + Math.random() * 2.8;
+        const h = 0.8 + Math.random() * 0.6;
+        const d = 2.2 + Math.random() * 2.2;
+        const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), cloudMat);
+        m.position.set((b - 1) * 2.0, (Math.random() - 0.5) * 0.4, (Math.random() - 0.5) * 1.4);
+        c.add(m);
+      }
+      c.position.set(
+        Math.random() * (TOTAL_COLS + 36) - 18,
+        (Math.random() > 0.35 ? -6.5 - Math.random() * 6 : 9 + Math.random() * 10),
+        Math.random() * 44 - 16
+      );
+      c.userData.speed = 0.35 + Math.random() * 0.55;
+      this.clouds.push(c);
+      this.cloudGroup.add(c);
+    }
+    this.scene.add(this.cloudGroup);
+  }
+
+  _buildTerrain() {
+    this.terrainGroup = new THREE.Group();
+    this.scene.add(this.terrainGroup);
+
+    this.tileMeshes = new Map(); // "col,row" -> { group, topMatArray, baseMats, col, row, side, isBridge, isPed, fell }
+    this.raycastTargets = [];
+
+    const islandGeo = new THREE.BoxGeometry(1, 1, 1);
+    const bridgeGeo = new THREE.BoxGeometry(1, 0.32, 1);
+
+    for (let col = 0; col < TOTAL_COLS; col++) {
+      for (let row = 0; row < TOTAL_ROWS; row++) {
+        const onLeft = isTileOnIsland(col, row, 0);
+        const onRight = isTileOnIsland(col, row, 1);
+        const onBridge = isTileOnBridge(col, row);
+        if (!onLeft && !onRight && !onBridge) continue;
+
+        const side = onLeft ? 0 : onRight ? 1 : -1;
+        const ped = side >= 0 ? getPedestalTile(side) : null;
+        const isPed = Boolean(ped && ped.col === col && ped.row === row);
+
+        const g = new THREE.Group();
+        g.position.set(col + 0.5, 0, row + 0.5);
+
+        if (onBridge) {
+          const deck = new THREE.Mesh(bridgeGeo, this.bridgeMat);
+          deck.position.y = -0.16;
+          deck.receiveShadow = true;
+          deck.castShadow = true;
+          deck.userData.tileInfo = { col, row, isBridge: true, isPed: false, side: -1 };
+          g.add(deck);
+          // Cute low wooden side rail post along outer bridge rows
+          if (row === BRIDGE_ROW_START || row === BRIDGE_ROW_END) {
+            const zOff = row === BRIDGE_ROW_START ? -0.45 : 0.45;
+            const post = new THREE.Mesh(
+              new THREE.BoxGeometry(0.14, 0.42, 0.14),
+              new THREE.MeshStandardMaterial({ color: 0x7a4824 })
+            );
+            post.position.set(0, 0.18, zOff);
+            post.castShadow = true;
+            g.add(post);
+          }
+          g.visible = false; // Lowers during REVEAL!
+          this.terrainGroup.add(g);
+          this.tileMeshes.set(`${col},${row}`, {
+            group: g,
+            topMesh: deck,
+            col,
+            row,
+            side: -1,
+            isBridge: true,
+            isPed: false,
+            targetY: 0,
+          });
+        } else {
+          // 6-face Minecraft grass block!
+          const topMat = isPed ? this.pedestalMat : this.grassTopMat;
+          const mats = [
+            this.grassSideMat,
+            this.grassSideMat,
+            topMat,
+            this.dirtMat,
+            this.grassSideMat,
+            this.grassSideMat,
+          ];
+          const topBlock = new THREE.Mesh(islandGeo, mats);
+          topBlock.position.y = -0.5;
+          topBlock.receiveShadow = true;
+          topBlock.castShadow = true;
+          topBlock.userData.tileInfo = { col, row, isBridge: false, isPed, side };
+          g.add(topBlock);
+          this.raycastTargets.push(topBlock);
+
+          // Chunky layered cliff underside (tapered Minecraft floating sky island!)
+          const localCol = onLeft ? col : col - (ISLAND_COLS + BRIDGE_COLS);
+          const edgeDist = Math.min(localCol, ISLAND_COLS - 1 - localCol, row, ISLAND_ROWS - 1 - row);
+          const depth = 1 + Math.min(3, Math.floor(edgeDist * 0.7)) + ((col * 7 + row * 13) % 2 === 0 ? 1 : 0);
+          for (let d = 1; d <= depth; d++) {
+            const sub = new THREE.Mesh(islandGeo, d <= 1 ? this.dirtMat : this.stoneMat);
+            sub.position.y = -0.5 - d;
+            g.add(sub);
+          }
+
+          // Pedestal glowing golden vertical beacon (Fortnite loot marker!)
+          if (isPed) {
+            const beam = new THREE.Mesh(
+              new THREE.CylinderGeometry(0.18, 0.34, 14, 12, 1, true),
+              new THREE.MeshBasicMaterial({
+                color: side === 0 ? 0x38bdf8 : 0xff6b35,
+                transparent: true,
+                opacity: 0.22,
+                side: THREE.DoubleSide,
+                depthWrite: false,
+              })
+            );
+            beam.position.y = 7;
+            g.add(beam);
+          }
+
+          this.terrainGroup.add(g);
+          this.tileMeshes.set(`${col},${row}`, {
+            group: g,
+            topMesh: topBlock,
+            baseMats: mats,
+            defaultTopMat: topMat,
+            col,
+            row,
+            side,
+            isBridge: false,
+            isPed,
+            targetY: 0,
+          });
+        }
+      }
+    }
+  }
+
+  _buildStormWall() {
+    // Opaque billowing 3D cloud/storm curtain hiding opponent fort during BUILD phase
+    this.stormWall = new THREE.Group();
+    const wallMat = new THREE.MeshStandardMaterial({
+      color: 0xdff4ff,
+      emissive: 0x9bd7ff,
+      emissiveIntensity: 0.38,
+      roughness: 0.9,
+      transparent: true,
+      opacity: 0.96,
+    });
+    const slab = new THREE.Mesh(new THREE.BoxGeometry(1.4, 14, ISLAND_ROWS + 12), wallMat);
+    slab.position.set(BRIDGE_CENTER_X, 4.5, WORLD_CENTER_Z);
+    this.stormWall.add(slab);
+
+    // Fluffy cloud puffs along the curtain
+    for (let z = -3; z <= ISLAND_ROWS + 3; z += 1.6) {
+      for (let y = 0; y <= 6; y += 2.2) {
+        const puff = new THREE.Mesh(
+          new THREE.BoxGeometry(2.1 + Math.random() * 0.8, 2.0 + Math.random() * 0.7, 2.0 + Math.random() * 0.6),
+          wallMat
+        );
+        puff.position.set(
+          BRIDGE_CENTER_X + (Math.random() - 0.5) * 1.4,
+          y + Math.random() * 0.6,
+          z + (Math.random() - 0.5) * 0.5
+        );
+        this.stormWall.add(puff);
+      }
+    }
+    this.scene.add(this.stormWall);
+  }
+
+  _buildPlayersAndChickens() {
+    this.entityGroup = new THREE.Group();
+    this.scene.add(this.entityGroup);
+
+    this.playerRigs = [
+      buildHeroRig(0x2d7ff9, 0x38bdf8, false), // Side 0: Blue Team
+      buildHeroRig(0xff595e, 0xff9f1c, true), // Side 1: Coral Team
+    ];
+    for (const rig of this.playerRigs) {
+      this.scene.add(rig.root);
+      this.scene.add(rig.shadow);
+    }
+
+    this.chickenMeshes = [buildRubberChickenMesh(), buildRubberChickenMesh()];
+    for (const ch of this.chickenMeshes) {
+      this.scene.add(ch);
+    }
+  }
+
+  _buildGhostPreview() {
+    this.ghostMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(1.02, 1.02, 1.02),
+      new THREE.MeshBasicMaterial({
+        color: 0x38ef7d,
+        transparent: true,
+        opacity: 0.42,
+        wireframe: false,
+      })
+    );
+    const edges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(1.03, 1.03, 1.03)),
+      new THREE.LineBasicMaterial({ color: 0xffffff })
+    );
+    this.ghostMesh.add(edges);
+    this.ghostMesh.visible = false;
+    this.scene.add(this.ghostMesh);
+  }
+
+  _buildPopLayer() {
+    this.popLayer = document.createElement('div');
+    this.popLayer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:18;overflow:hidden;';
+    document.body.appendChild(this.popLayer);
+  }
+
+  _createPlayerState(side) {
+    const sp = getSpawnPos(side);
+    return {
+      side,
+      x: sp.x / TILE_SIZE,
+      y: 0,
+      z: sp.y / TILE_SIZE,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      grounded: true,
+      yaw: side === 0 ? Math.PI / 2 : -Math.PI / 2,
+      weapon: 'plunger',
+      ammo: Infinity,
+      fireCooldown: 0,
+      dashCooldown: 0,
+      dashTimer: 0,
+      dashDirX: 0,
+      dashDirZ: 0,
+      scrap: START_SCRAP,
+      kos: 0,
+      bigHeadTimer: 0,
+      slipTimer: 0,
+      invulnTimer: 0,
+      swingTimer: 0,
+      falling: false,
+      fallTimer: 0,
+      respawnTimer: 0,
+      carryingChicken: -1,
+      walkAnim: 0,
+      squash: 1,
+      netTargetX: sp.x / TILE_SIZE,
+      netTargetY: 0,
+      netTargetZ: sp.y / TILE_SIZE,
+      netTargetYaw: side === 0 ? Math.PI / 2 : -Math.PI / 2,
+      hasNetTarget: false,
+      aiTimer: 0,
+      aiGoalX: sp.x / TILE_SIZE,
+      aiGoalZ: sp.y / TILE_SIZE,
+      aiSteerSide: 1,
+      aiSteerTimer: 0,
+      slimeSfxTimer: 0,
+    };
   }
 
   // ---------------------------------------------------------------------------
-  // Lifecycle & Resize
+  // Public API
   // ---------------------------------------------------------------------------
 
   startLoop() {
-    if (this._running) return;
-    this._running = true;
-    this._lastTs = performance.now();
-    const tick = (now) => {
-      if (!this._running) return;
-      const rawDt = (now - this._lastTs) / 1000;
-      this._lastTs = now;
-      const dt = clamp(rawDt, 0, 0.05);
-      this._update(dt);
-      this._render();
-      this._rafId = requestAnimationFrame(tick);
-    };
-    this._rafId = requestAnimationFrame(tick);
+    if (this._rafId !== null) return;
+    this._lastFrameTime = performance.now();
+    this._rafId = requestAnimationFrame(this._boundLoop);
   }
 
   stopLoop() {
-    this._running = false;
-    if (this._rafId) {
+    if (this._rafId !== null) {
       cancelAnimationFrame(this._rafId);
-      this._rafId = 0;
+      this._rafId = null;
     }
   }
 
   resize() {
     if (!this.canvas) return;
-    const rect = this.canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.floor(rect.width || window.innerWidth || 800));
-    const h = Math.max(1, Math.floor(rect.height || window.innerHeight || 450));
-    const dpr = clamp(window.devicePixelRatio || 1, 1, 2);
-    this.viewW = w;
-    this.viewH = h;
-    this.dpr = dpr;
-    const targetW = Math.floor(w * dpr);
-    const targetH = Math.floor(h * dpr);
-    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
-      this.canvas.width = targetW;
-      this.canvas.height = targetH;
-    }
+    const w = this.canvas.clientWidth || window.innerWidth || 844;
+    const h = this.canvas.clientHeight || window.innerHeight || 390;
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = w / Math.max(1, h);
+    this.camera.updateProjectionMatrix();
   }
 
-  // ---------------------------------------------------------------------------
-  // Match Control Public Methods
-  // ---------------------------------------------------------------------------
+  returnToLobby() {
+    this._resetMatchState();
+    this.phase = MATCH_PHASES.LOBBY;
+    this.stormWall.visible = false;
+    this.ghostMesh.visible = false;
+    this._setCrosshairVisible(false);
+    this._setBridgeVisible(true, 0);
+    this._resetTerrainPositions();
+    this.onPhaseChange(this.phase);
+    this._emitHud();
+  }
 
   startSoloMatch() {
     this.mode = 'solo';
     this.isHost = true;
     this.localSide = 0;
-    this.removeMode = false;
-    this.selectedBlock = BLOCK_LIST[0] || 'cardboard';
-    this._resetEntities();
-    this._planBotFort(1);
-    this._enterPhase(MATCH_PHASES.BUILD, BUILD_DURATION, true);
-    this._snapCameraImmediate();
-    this._emitHud(true);
+    this._beginMatch();
   }
 
   startMultiMatch({ role } = {}) {
     this.mode = 'multi';
     this.isHost = role === 'host';
-    this.localSide = this.isHost ? 0 : 1;
-    this.removeMode = false;
-    this.selectedBlock = BLOCK_LIST[0] || 'cardboard';
-    this._resetEntities();
-    this._enterPhase(MATCH_PHASES.BUILD, BUILD_DURATION, false);
-    this._snapCameraImmediate();
-    this._emitHud(true);
+    this.localSide = role === 'host' ? 0 : 1;
+    this._beginMatch();
   }
 
-  returnToLobby() {
-    this.removeMode = false;
-    this._resetEntities();
-    this._enterPhase(MATCH_PHASES.LOBBY, 0, false);
-    this._emitHud(true);
-  }
+  _beginMatch() {
+    this._resetMatchState();
+    this.phase = MATCH_PHASES.BUILD;
+    this.phaseDuration = BUILD_DURATION;
+    this.timeLeft = BUILD_DURATION;
+    this.camYaw = this.localSide === 0 ? Math.PI / 2 : -Math.PI / 2;
+    this.camPitch = 0.44;
+    this.stormWall.visible = true;
+    this._setBridgeVisible(false, 0);
+    this._setCrosshairVisible(false);
 
-  setInput({ moveX = 0, moveY = 0, aimX = 0, aimY = 0, aimActive = false, fireHeld = false } = {}) {
-    const mag = Math.hypot(moveX, moveY);
-    if (mag > 1) {
-      this.input.moveX = moveX / mag;
-      this.input.moveY = moveY / mag;
-    } else {
-      this.input.moveX = Number.isFinite(moveX) ? moveX : 0;
-      this.input.moveY = Number.isFinite(moveY) ? moveY : 0;
+    // Spawn initial glowing scrap cubes
+    for (let i = 0; i < SCRAP_INITIAL_COUNT; i++) {
+      this._spawnScrapOnIsland(this.localSide);
+      if (this.mode === 'solo') this._spawnScrapOnIsland(1);
     }
-    this.input.aimX = Number.isFinite(aimX) ? aimX : 0;
-    this.input.aimY = Number.isFinite(aimY) ? aimY : 0;
-    this.input.aimActive = Boolean(aimActive);
-    this.input.fireHeld = Boolean(fireHeld);
+
+    this.onPhaseChange(this.phase);
+    this._emitHud();
+  }
+
+  _resetMatchState() {
+    // Clear dynamic blocks
+    for (const blk of this.blocks.values()) {
+      if (blk.mesh) this.entityGroup.remove(blk.mesh);
+    }
+    this.blocks.clear();
+
+    // Clear scrap, crates, projectiles, peels, particles, pop texts
+    for (const s of this.scrapItems) if (s.mesh) this.entityGroup.remove(s.mesh);
+    this.scrapItems = [];
+    for (const c of this.crates) if (c.mesh) this.entityGroup.remove(c.mesh);
+    this.crates = [];
+    for (const pr of this.projectiles) if (pr.mesh) this.entityGroup.remove(pr.mesh);
+    this.projectiles = [];
+    for (const pe of this.peels) if (pe.mesh) this.entityGroup.remove(pe.mesh);
+    this.peels = [];
+    for (const pt of this.particles) if (pt.mesh) this.entityGroup.remove(pt.mesh);
+    this.particles = [];
+    for (const pop of this.popTexts) if (pop.el?.parentNode) pop.el.parentNode.removeChild(pop.el);
+    this.popTexts = [];
+
+    this.players = [this._createPlayerState(0), this._createPlayerState(1)];
+    this.chickens = [0, 1].map((side) => {
+      const ped = getPedestalTile(side);
+      return {
+        side,
+        x: ped.col + 0.5,
+        y: 0,
+        z: ped.row + 0.5,
+        state: 'pedestal', // 'pedestal' | 'carried' | 'dropped'
+        carrier: -1,
+        dropTimer: 0,
+      };
+    });
+
+    // Attach chickens back to scene root
+    for (let i = 0; i < 2; i++) {
+      this.scene.add(this.chickenMeshes[i]);
+    }
+
+    this.matchElapsed = 0;
+    this.shrinkLevel = 0;
+    this.shrinkWarn = false;
+    this.activeMutator = null;
+    this.mutatorTimeLeft = 0;
+    this.nextMutatorTimer = MUTATOR_INTERVAL;
+    this.scrapTimer = SCRAP_SPAWN_INTERVAL;
+    this.crateTimer = CRATE_SPAWN_INTERVAL;
+    this.netSyncTimer = 0;
+    this.countdownLastSec = 0;
+    this.shakeTime = 0;
+    this.shakePower = 0;
+    this.hitstopTimer = 0;
+    this.removeMode = false;
+    this._lastWinnerSent = false;
+    this._resetTerrainPositions();
+    this._updateTerrainMutatorMaterials();
+  }
+
+  _resetTerrainPositions() {
+    for (const t of this.tileMeshes.values()) {
+      t.group.position.set(t.col + 0.5, 0, t.row + 0.5);
+      t.group.rotation.set(0, 0, 0);
+      t.targetY = 0;
+      t.fell = false;
+      t.group.visible = t.isBridge ? this.phase !== MATCH_PHASES.BUILD : true;
+    }
+  }
+
+  _setBridgeVisible(visible, dropOffset = 0) {
+    for (const t of this.tileMeshes.values()) {
+      if (!t.isBridge) continue;
+      t.group.visible = visible;
+      if (visible) {
+        t.group.position.y = dropOffset;
+      }
+    }
+  }
+
+  _setCrosshairVisible(visible) {
+    const el = document.getElementById('crosshair');
+    if (el) el.classList.toggle('hidden', !visible);
+  }
+
+  setInput(inputObj = {}) {
+    this.input.moveX = clamp(Number(inputObj.moveX) || 0, -1, 1);
+    this.input.moveY = clamp(Number(inputObj.moveY) || 0, -1, 1);
+    this.input.fireHeld = Boolean(inputObj.fireHeld);
+    if (typeof inputObj.camTurn === 'number') {
+      this.input.camTurn = clamp(inputObj.camTurn, -1, 1);
+    }
+  }
+
+  rotateCamera(dYaw, dPitch = 0) {
+    this.camYaw = normAngle(this.camYaw + dYaw);
+    this.camPitch = clamp(this.camPitch + dPitch, 0.16, 0.85);
   }
 
   setSelectedBlock(blockId) {
     if (BLOCKS[blockId]) {
       this.selectedBlock = blockId;
       this.removeMode = false;
-      this._emitHud(true);
+      this._emitHud();
     }
   }
 
-  setRemoveMode(bool) {
-    this.removeMode = Boolean(bool);
-    this._emitHud(true);
+  setRemoveMode(val) {
+    this.removeMode = Boolean(val);
+    this._emitHud();
+    return this.removeMode;
   }
 
   toggleRemoveMode() {
     this.removeMode = !this.removeMode;
-    this._emitHud(true);
+    this._emitHud();
     return this.removeMode;
   }
 
-  triggerBuildAction() {
-    if (this.phase !== MATCH_PHASES.BUILD) return false;
+  triggerJump() {
+    if (this.phase !== MATCH_PHASES.BUILD && this.phase !== MATCH_PHASES.BRAWL) return;
     const p = this.players[this.localSide];
-    if (!p) return false;
-    const tile = this._getBuildTargetTile(p);
-    if (!tile) return false;
-    if (this.removeMode) {
-      return this._tryRemoveBlock(this.localSide, tile.col, tile.row, true);
+    if (!p || p.falling || p.respawnTimer > 0) return;
+    if (p.grounded) {
+      const lowGrav = this.activeMutator?.id === 'low_gravity';
+      p.vy = lowGrav ? JUMP_VELOCITY * 1.28 : JUMP_VELOCITY;
+      p.grounded = false;
+      p.squash = 1.28;
+      this.sfx?.boing?.();
+      this._spawnBurst(p.x, p.y + 0.1, p.z, 0xffffff, 5, 2.2);
     }
-    return this._tryPlaceBlock(this.localSide, tile.col, tile.row, this.selectedBlock, true);
-  }
-
-  triggerFire() {
-    if (this.phase !== MATCH_PHASES.BRAWL) return false;
-    const p = this.players[this.localSide];
-    if (!p || p.falling || p.respawnTimer > 0) return false;
-    return this._tryFireWeapon(p, true);
   }
 
   triggerDash() {
-    if (this.phase !== MATCH_PHASES.BRAWL && this.phase !== MATCH_PHASES.BUILD) return false;
+    if (this.phase !== MATCH_PHASES.BRAWL) return;
     const p = this.players[this.localSide];
-    if (!p || p.falling || p.respawnTimer > 0) return false;
-    return this._tryDash(p);
+    if (!p || p.falling || p.respawnTimer > 0 || p.dashCooldown > 0) return;
+    const moveWorld = this._inputToWorldDir(this.input.moveX, this.input.moveY);
+    let dx = moveWorld.x;
+    let dz = moveWorld.z;
+    if (Math.hypot(dx, dz) < 0.1) {
+      dx = Math.sin(this.camYaw);
+      dz = Math.cos(this.camYaw);
+    }
+    const len = Math.max(0.001, Math.hypot(dx, dz));
+    p.dashDirX = dx / len;
+    p.dashDirZ = dz / len;
+    p.dashTimer = DASH_DURATION;
+    p.dashCooldown = DASH_COOLDOWN;
+    p.squash = 1.25;
+    this.sfx?.whoosh?.();
+    this._spawnBurst(p.x, p.y + 0.5, p.z, 0x38bdf8, 8, 3.8);
+  }
+
+  triggerBuildAction() {
+    if (this.phase !== MATCH_PHASES.BUILD) return;
+    const target = this._getBuildTarget();
+    if (!target) return;
+    this._applyBuildOrRemove(target.col, target.row, target.level);
+  }
+
+  triggerFire() {
+    if (this.phase !== MATCH_PHASES.BRAWL) return;
+    const p = this.players[this.localSide];
+    if (!p || p.falling || p.respawnTimer > 0) return;
+    this._tryFireWeapon(p, true);
   }
 
   handleCanvasTap(clientX, clientY) {
-    if (!this.canvas) return;
-    const world = this._screenToWorld(clientX, clientY);
-    if (this.phase === MATCH_PHASES.BUILD) {
-      const { col, row } = worldToGrid(world.x, world.y);
-      if (!isTileOnIsland(col, row, this.localSide)) {
-        const p = this.players[this.localSide];
-        if (p) {
-          this._spawnFloatingText(world.x, world.y, 'YOUR ISLAND!', '#ff6b6b', 0.9);
-        }
-        return;
-      }
+    if (this.phase === MATCH_PHASES.BRAWL) {
+      this.triggerFire();
+      return;
+    }
+    if (this.phase !== MATCH_PHASES.BUILD) return;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    this._ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this._ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this._raycaster.setFromCamera(this._ndc, this.camera);
+
+    const targets = [...this.raycastTargets];
+    for (const blk of this.blocks.values()) {
+      if (blk.mesh && blk.owner === this.localSide) targets.push(blk.mesh);
+    }
+    const hits = this._raycaster.intersectObjects(targets, false);
+    if (!hits.length) return;
+    const hit = hits[0];
+    const blkInfo = hit.object.userData.blockInfo;
+    if (blkInfo) {
       if (this.removeMode) {
-        this._tryRemoveBlock(this.localSide, col, row, true);
+        this._applyBuildOrRemove(blkInfo.col, blkInfo.row, blkInfo.level);
       } else {
-        this._tryPlaceBlock(this.localSide, col, row, this.selectedBlock, true);
+        const n = hit.face?.normal || new THREE.Vector3(0, 1, 0);
+        const tc = blkInfo.col + Math.round(n.x);
+        const tr = blkInfo.row + Math.round(n.z);
+        const tl = blkInfo.level + Math.round(n.y);
+        this._applyBuildOrRemove(tc, tr, tl);
       }
-    } else if (this.phase === MATCH_PHASES.BRAWL) {
-      const p = this.players[this.localSide];
-      if (!p || p.falling || p.respawnTimer > 0) return;
-      const dx = world.x - p.x;
-      const dy = world.y - p.y;
-      if (dx * dx + dy * dy > 16) {
-        p.aimAngle = Math.atan2(dy, dx);
-        p.aimX = Math.cos(p.aimAngle);
-        p.aimY = Math.sin(p.aimAngle);
-      }
-      this._tryFireWeapon(p, true);
+      return;
+    }
+    const tileInfo = hit.object.userData.tileInfo;
+    if (tileInfo && !tileInfo.isBridge) {
+      this._applyBuildOrRemove(tileInfo.col, tileInfo.row, 0);
     }
   }
 
   getStateSnapshot() {
-    const me = this.players[this.localSide];
-    const opp = this.players[1 - this.localSide];
-    let myBlockCount = 0;
-    for (const b of this.blocks.values()) {
-      if (b.owner === this.localSide) myBlockCount++;
-    }
     return {
       phase: this.phase,
-      timeLeft: Math.max(0, this.timeLeft),
+      timeLeft: this.timeLeft,
       mode: this.mode,
       localSide: this.localSide,
-      scrap: me ? me.scrap : 0,
-      myKos: me ? me.kos : 0,
-      oppKos: opp ? opp.kos : 0,
-      blockCount: myBlockCount,
-      weapon: me ? me.weapon : 'plunger',
-      ammo: me ? me.ammo : Infinity,
-      removeMode: this.removeMode,
-      selectedBlock: this.selectedBlock,
-      dashCooldownFrac: me ? clamp(me.dashCooldown / DASH_COOLDOWN, 0, 1) : 0,
+      scrap: this.players[this.localSide]?.scrap ?? 0,
+      myKos: this.players[this.localSide]?.kos ?? 0,
+      oppKos: this.players[1 - this.localSide]?.kos ?? 0,
+      blockCount: this.blocks.size,
       players: this.players.map((p) => ({
         side: p.side,
         x: p.x,
         y: p.y,
-        scrap: p.scrap,
-        kos: p.kos,
+        z: p.z,
         weapon: p.weapon,
-        ammo: p.ammo,
-        bigHead: p.bigHeadTimer > 0,
-        carryingChicken: p.carryingChicken,
+        kos: p.kos,
+        scrap: p.scrap,
       })),
-      activeMutator: this.activeMutator
-        ? {
-            id: this.activeMutator.id,
-            name: this.activeMutator.name,
-            banner: this.activeMutator.banner,
-            color: this.activeMutator.color,
-            icon: this.activeMutator.icon,
-            timeLeft: Math.max(0, this.activeMutator.timeLeft),
-          }
-        : null,
+      activeMutator: this.activeMutator,
     };
   }
 
   // ---------------------------------------------------------------------------
-  // Network Message Handling
+  // Main Loop & Simulation
   // ---------------------------------------------------------------------------
 
-  handleNetMessage(packet) {
-    if (!packet || typeof packet !== 'object' || !packet.type) return;
-    const remoteSide = 1 - this.localSide;
-
-    switch (packet.type) {
-      case MSG.PHASE_CHANGE: {
-        const nextPhase = packet.phase;
-        if (!nextPhase) return;
-        const duration = typeof packet.timeLeft === 'number' ? packet.timeLeft : undefined;
-        if (nextPhase === MATCH_PHASES.REVEAL && this.phase === MATCH_PHASES.BUILD) {
-          this._enterPhase(MATCH_PHASES.REVEAL, duration ?? REVEAL_DURATION, false);
-        } else if (nextPhase === MATCH_PHASES.BRAWL && this.phase !== MATCH_PHASES.BRAWL) {
-          this._enterPhase(MATCH_PHASES.BRAWL, duration ?? BRAWL_DURATION, false);
-        } else if (nextPhase === MATCH_PHASES.BUILD && this.phase !== MATCH_PHASES.BUILD) {
-          this._enterPhase(MATCH_PHASES.BUILD, duration ?? BUILD_DURATION, false);
-        }
-        break;
-      }
-
-      case MSG.SYNC_POS: {
-        const side = typeof packet.side === 'number' ? packet.side : remoteSide;
-        if (side === this.localSide) return;
-        const rp = this.players[side];
-        if (!rp) return;
-        if (typeof packet.x === 'number' && typeof packet.y === 'number') {
-          rp.targetX = packet.x;
-          rp.targetY = packet.y;
-          if (!rp.hasNetTarget) {
-            rp.x = packet.x;
-            rp.y = packet.y;
-            rp.hasNetTarget = true;
-          }
-        }
-        if (typeof packet.vx === 'number') rp.vx = packet.vx;
-        if (typeof packet.vy === 'number') rp.vy = packet.vy;
-        if (typeof packet.aimAngle === 'number') {
-          rp.aimAngle = packet.aimAngle;
-          rp.aimX = Math.cos(packet.aimAngle);
-          rp.aimY = Math.sin(packet.aimAngle);
-        }
-        if (packet.weapon && WEAPONS[packet.weapon]) rp.weapon = packet.weapon;
-        if (typeof packet.ammo === 'number' || packet.ammo === null) {
-          rp.ammo = packet.ammo === null ? Infinity : packet.ammo;
-        }
-        if (typeof packet.bigHead === 'boolean') {
-          rp.bigHeadTimer = packet.bigHead ? Math.max(rp.bigHeadTimer, 0.25) : 0;
-        }
-        if (typeof packet.slip === 'boolean') {
-          rp.slipTimer = packet.slip ? Math.max(rp.slipTimer, 0.2) : 0;
-        }
-        if (typeof packet.falling === 'boolean') {
-          rp.falling = packet.falling;
-        }
-        if (typeof packet.kos === 'number') {
-          rp.kos = Math.max(rp.kos, packet.kos);
-        }
-        if (typeof packet.scrap === 'number') {
-          rp.scrap = packet.scrap;
-        }
-        if (typeof packet.carryingChicken === 'number') {
-          rp.carryingChicken = packet.carryingChicken;
-        }
-        // Host clock sync for guest
-        if (!this.isHost) {
-          if (typeof packet.timeLeft === 'number') {
-            this.timeLeft = packet.timeLeft;
-          }
-          if (typeof packet.shrinkLevel === 'number') {
-            this.shrinkLevel = packet.shrinkLevel;
-          }
-          if (typeof packet.shrinkWarn === 'boolean') {
-            this.shrinkWarn = packet.shrinkWarn;
-          }
-        }
-        break;
-      }
-
-      case MSG.BUILD_SNAPSHOT: {
-        const owner = typeof packet.side === 'number' ? packet.side : remoteSide;
-        if (owner === this.localSide) return;
-        // Replace all blocks belonging to remote owner
-        for (const [key, b] of this.blocks.entries()) {
-          if (b.owner === owner) this.blocks.delete(key);
-        }
-        if (Array.isArray(packet.blocks)) {
-          for (const raw of packet.blocks) {
-            if (!raw || !BLOCKS[raw.type]) continue;
-            const col = Math.round(raw.col);
-            const row = Math.round(raw.row);
-            if (!isTileOnIsland(col, row, owner)) continue;
-            const def = BLOCKS[raw.type];
-            const key = tileKey(col, row);
-            this.blocks.set(key, {
-              col,
-              row,
-              key,
-              owner,
-              type: raw.type,
-              hp: typeof raw.hp === 'number' ? raw.hp : def.maxHp,
-              maxHp: def.maxHp,
-              wobble: 0,
-              wobbleTimer: 0,
-              state: 'idle',
-              openTimer: 0,
-              coilTimer: 0,
-              hurtFlash: 0,
-              createdAt: this.elapsed,
-            });
-          }
-        }
-        break;
-      }
-
-      case MSG.BLOCK_UPDATE: {
-        const { action, col, row, owner, blockType, hp } = packet;
-        if (typeof col !== 'number' || typeof row !== 'number') return;
-        const key = tileKey(col, row);
-        if (action === 'place' && BLOCKS[blockType]) {
-          const def = BLOCKS[blockType];
-          this.blocks.set(key, {
-            col,
-            row,
-            key,
-            owner: typeof owner === 'number' ? owner : remoteSide,
-            type: blockType,
-            hp: typeof hp === 'number' ? hp : def.maxHp,
-            maxHp: def.maxHp,
-            wobble: 0.4,
-            wobbleTimer: 0.25,
-            state: 'idle',
-            openTimer: 0,
-            coilTimer: 0,
-            hurtFlash: 0,
-            createdAt: this.elapsed,
-          });
-        } else if (action === 'remove') {
-          const b = this.blocks.get(key);
-          if (b) {
-            this._spawnBlockBreakParticles(b);
-            this.blocks.delete(key);
-          }
-        } else if (action === 'damage') {
-          const b = this.blocks.get(key);
-          if (b) {
-            b.hp = typeof hp === 'number' ? hp : b.hp - 1;
-            b.hurtFlash = 0.16;
-            b.wobbleTimer = 0.22;
-            if (b.hp <= 0) {
-              this._spawnBlockBreakParticles(b);
-              this.sfx?.breakBlock?.();
-              this.blocks.delete(key);
-            }
-          }
-        } else if (action === 'open') {
-          const b = this.blocks.get(key);
-          if (b && b.type === 'trapdoor') {
-            b.state = 'open';
-            b.openTimer = 2.5;
-            this.sfx?.trapdoorFall?.();
-            const pos = this._tileCenter(col, row);
-            this._spawnFloatingText(pos.x, pos.y - 12, 'TRAP!', '#ff4d6d', 1.25);
-          }
-        } else if (action === 'wobble') {
-          const b = this.blocks.get(key);
-          if (b) {
-            b.wobbleTimer = 0.35;
-            b.coilTimer = b.type === 'spring' ? 0.4 : b.coilTimer;
-          }
-        }
-        break;
-      }
-
-      case MSG.FIRE: {
-        const side = typeof packet.side === 'number' ? packet.side : remoteSide;
-        const p = this.players[side];
-        if (!p) return;
-        const weaponId = packet.weapon && WEAPONS[packet.weapon] ? packet.weapon : p.weapon;
-        const angle = typeof packet.angle === 'number' ? packet.angle : p.aimAngle;
-        const originX = typeof packet.x === 'number' ? packet.x : p.x;
-        const originY = typeof packet.y === 'number' ? packet.y : p.y;
-        p.aimAngle = angle;
-        this._spawnWeaponAttack(p, weaponId, originX, originY, angle, false);
-        break;
-      }
-
-      case MSG.HIT: {
-        const targetSide = typeof packet.target === 'number' ? packet.target : this.localSide;
-        const tp = this.players[targetSide];
-        if (!tp || tp.falling) return;
-        if (typeof packet.kvx === 'number' && typeof packet.kvy === 'number') {
-          tp.vx += packet.kvx;
-          tp.vy += packet.kvy;
-        }
-        if (typeof packet.attacker === 'number') {
-          tp.lastAttacker = packet.attacker;
-          tp.lastAttackerTimer = 4.0;
-        }
-        tp.hitFlash = 0.16;
-        if (packet.effect === 'bighead') {
-          const dur = WEAPONS.bighead?.inflateDuration ?? 6;
-          tp.bigHeadTimer = dur;
-          this.sfx?.squeak?.();
-          this._spawnFloatingText(tp.x, tp.y - 26, 'BIG HEAD!', '#f472b6', 1.15);
-        } else if (packet.effect === 'slip') {
-          tp.slipTimer = 1.1;
-          tp.slipVx = packet.kvx ?? tp.vx;
-          tp.slipVy = packet.kvy ?? tp.vy;
-          this.sfx?.bananaSlip?.();
-          this._spawnFloatingText(tp.x, tp.y - 22, 'SLIP!', '#fde047', 1.1);
-        } else if (packet.effect === 'bonk') {
-          this.sfx?.bonk?.();
-          this._addShake(0.22, 8);
-          this._spawnFloatingText(tp.x, tp.y - 24, 'BONK!', '#ff9f1c', 1.25);
-          this._dropCarriedChicken(tp, false);
-        } else if (packet.effect === 'tornado') {
-          this._dropCarriedChicken(tp, false);
-        }
-        break;
-      }
-
-      case MSG.CRATE_SPAWN: {
-        if (typeof packet.x !== 'number' || typeof packet.y !== 'number') return;
-        this.crates.push({
-          id: packet.id || this._nextEntityId++,
-          x: packet.x,
-          y: packet.y,
-          z: 240,
-          vz: 0,
-          landed: false,
-          bobPhase: Math.random() * Math.PI * 2,
-          life: 24,
-        });
-        break;
-      }
-
-      case MSG.PICKUP_CRATE: {
-        const idx = this.crates.findIndex((c) => c.id === packet.id);
-        if (idx >= 0) {
-          const c = this.crates[idx];
-          this._spawnBurst(c.x, c.y, '#fde047', 14, 'confetti');
-          this.crates.splice(idx, 1);
-        }
-        const side = typeof packet.side === 'number' ? packet.side : remoteSide;
-        const p = this.players[side];
-        if (p && packet.weapon && WEAPONS[packet.weapon]) {
-          p.weapon = packet.weapon;
-          p.ammo = WEAPONS[packet.weapon].ammo ?? 5;
-          this.sfx?.crateOpen?.();
-          this._spawnFloatingText(p.x, p.y - 28, WEAPONS[packet.weapon].name.toUpperCase() + '!', WEAPONS[packet.weapon].color, 1.05);
-        }
-        break;
-      }
-
-      case MSG.CHICKEN_EVENT: {
-        const { event, chickenSide, actorSide, x, y } = packet;
-        const ch = this.chickens[chickenSide];
-        if (!ch) return;
-        if (event === 'pickup') {
-          ch.state = 'carried';
-          ch.carrier = actorSide;
-          const actor = this.players[actorSide];
-          if (actor) actor.carryingChicken = chickenSide;
-          this.sfx?.squeak?.();
-          this._spawnFloatingText(ch.x, ch.y - 24, 'HEIST!', '#fde047', 1.2);
-        } else if (event === 'drop') {
-          this._releaseChickenToGround(ch, x ?? ch.x, y ?? ch.y);
-        } else if (event === 'return') {
-          this._returnChickenToPedestal(ch);
-          this.sfx?.squeak?.();
-          this._spawnFloatingText(ch.x, ch.y - 24, 'RETURNED!', '#4ade80', 1.1);
-        } else if (event === 'score') {
-          if (this.phase !== MATCH_PHASES.GAME_OVER) {
-            this._finishMatch(actorSide, 'CHICKEN HEIST!', false);
-          }
-        }
-        break;
-      }
-
-      case MSG.VOID_KO: {
-        const victimSide = typeof packet.victim === 'number' ? packet.victim : remoteSide;
-        const killerSide = 1 - victimSide;
-        const vp = this.players[victimSide];
-        const kp = this.players[killerSide];
-        if (vp && !vp.falling && vp.respawnTimer <= 0) {
-          this._startVoidFall(vp, packet.cause || 'void', false);
-        }
-        if (kp && typeof packet.killerKos === 'number') {
-          kp.kos = Math.max(kp.kos, packet.killerKos);
-        }
-        this._emitHud(true);
-        break;
-      }
-
-      case MSG.MUTATOR: {
-        if (packet.id === null) {
-          this._clearMutator();
-        } else {
-          const def = MUTATORS.find((m) => m.id === packet.id);
-          if (def) {
-            this._activateMutator(def, packet.duration ?? MUTATOR_DURATION, false);
-          }
-        }
-        break;
-      }
-
-      case MSG.GAME_OVER: {
-        if (this.phase !== MATCH_PHASES.GAME_OVER) {
-          this._finishMatch(packet.winnerSide, packet.reason || 'MATCH OVER!', false);
-        }
-        break;
-      }
-
-      default:
-        break;
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // Internal Reset & Phase Helpers
-  // ---------------------------------------------------------------------------
-
-  _createClouds() {
-    const arr = [];
-    for (let i = 0; i < 12; i++) {
-      arr.push({
-        x: Math.random() * (WORLD_WIDTH + 600) - 300,
-        y: Math.random() * (WORLD_HEIGHT + 340) - 170,
-        scale: 0.65 + Math.random() * 0.9,
-        speed: 10 + Math.random() * 18,
-        layer: i < 5 ? 0 : 1,
-        puffs: 3 + (i % 3),
-      });
-    }
-    return arr;
-  }
-
-  _tileCenter(col, row) {
-    const pt = gridToWorld(col, row);
-    // Guard against gridToWorld returning top-left vs center
-    const expectedCenterX = (col + 0.5) * TILE_SIZE;
-    const expectedCenterY = (row + 0.5) * TILE_SIZE;
-    if (pt && Math.abs(pt.x - expectedCenterX) < 2 && Math.abs(pt.y - expectedCenterY) < 2) {
-      return pt;
-    }
-    return { x: expectedCenterX, y: expectedCenterY };
-  }
-
-  _safeSpawnPos(side) {
-    const sp = getSpawnPos(side);
-    if (sp && typeof sp.x === 'number' && typeof sp.y === 'number') {
-      return { x: sp.x, y: sp.y };
-    }
-    const ped = getPedestalTile(side);
-    return this._tileCenter(side === 0 ? ped.col + 2 : ped.col - 2, ped.row);
-  }
-
-  _resetEntities() {
-    this.blocks.clear();
-    this.scrapItems = [];
-    this.crates = [];
-    this.projectiles = [];
-    this.peels = [];
-    this.windCones = [];
-    this.malletSwings = [];
-    this.particles = [];
-    this.floatingTexts = [];
-    this.activeMutator = null;
-    this.lastMutatorId = null;
-    this.shrinkLevel = 0;
-    this.shrinkWarn = false;
-    this.shrinkWarnTimer = 0;
-    this.pendingShrinkTarget = 0;
-    this.scrapSpawnTimer = SCRAP_SPAWN_INTERVAL;
-    this.crateSpawnTimer = 5.0;
-    this.mutatorTimer = MUTATOR_INTERVAL * 0.65;
-    this.winnerSide = -1;
-    this.gameOverReason = '';
-    this._gameOverEmitted = false;
-    this.hitstopTimer = 0;
-    this.shakeTime = 0;
-    this.shakeMag = 0;
-    this.lastBeepSec = -1;
-    this.fogProgress = 1;
-    this.bridgeSlam = 0;
-
-    this.players = [0, 1].map((side) => {
-      const sp = this._safeSpawnPos(side);
-      const aimAngle = side === 0 ? 0 : Math.PI;
-      return {
-        side,
-        x: sp.x,
-        y: sp.y,
-        vx: 0,
-        vy: 0,
-        aimX: Math.cos(aimAngle),
-        aimY: Math.sin(aimAngle),
-        aimAngle,
-        scrap: START_SCRAP,
-        kos: 0,
-        weapon: 'plunger',
-        ammo: Infinity,
-        fireCooldown: 0,
-        dashCooldown: 0,
-        dashTimer: 0,
-        dashDirX: Math.cos(aimAngle),
-        dashDirY: Math.sin(aimAngle),
-        invulnTimer: 0,
-        respawnTimer: 0,
-        falling: false,
-        fallTimer: 0,
-        fallStartX: sp.x,
-        fallStartY: sp.y,
-        fallCause: '',
-        slipTimer: 0,
-        slipVx: 0,
-        slipVy: 0,
-        bigHeadTimer: 0,
-        hitFlash: 0,
-        slimeTimer: 0,
-        squelchCooldown: 0,
-        springCooldown: 0,
-        mattressCooldown: 0,
-        walkCycle: 0,
-        squashX: 1,
-        squashY: 1,
-        targetX: sp.x,
-        targetY: sp.y,
-        hasNetTarget: false,
-        lastAttacker: -1,
-        lastAttackerTimer: 0,
-        carryingChicken: -1,
-      };
-    });
-
-    this.chickens = [0, 1].map((side) => {
-      const ped = getPedestalTile(side);
-      const pos = this._tileCenter(ped.col, ped.row);
-      return {
-        side,
-        state: 'pedestal',
-        carrier: -1,
-        x: pos.x,
-        y: pos.y,
-        homeX: pos.x,
-        homeY: pos.y,
-        dropTimer: 0,
-        bobPhase: side * 1.9,
-        squeakPulse: 0,
-      };
-    });
-
-    // Spawn initial scrap on both islands
-    for (let side = 0; side < 2; side++) {
-      for (let i = 0; i < SCRAP_INITIAL_COUNT; i++) {
-        this._spawnScrapOnIsland(side);
-      }
-    }
-  }
-
-  _enterPhase(nextPhase, duration, broadcast = false) {
-    this.phase = nextPhase;
-    this.phaseElapsed = 0;
-    this.lastBeepSec = -1;
-    if (typeof duration === 'number') {
-      this.timeLeft = duration;
-    }
-
-    if (nextPhase === MATCH_PHASES.LOBBY) {
-      this.fogProgress = 0;
-      this.bridgeSlam = 1;
-    } else if (nextPhase === MATCH_PHASES.BUILD) {
-      this.fogProgress = 1;
-      this.bridgeSlam = 0;
-      this.activeMutator = null;
-      this.shrinkLevel = 0;
-      this.shrinkWarn = false;
-    } else if (nextPhase === MATCH_PHASES.REVEAL) {
-      this.timeLeft = duration ?? REVEAL_DURATION;
-      this.removeMode = false;
-      this.bridgeSlam = 0;
-      this.sfx?.horn?.();
-      this._addShake(0.45, 7);
-      // Reset players cleanly back to home spawns for fair brawl start
-      for (const p of this.players) {
-        const sp = this._safeSpawnPos(p.side);
-        p.x = sp.x;
-        p.y = sp.y;
-        p.targetX = sp.x;
-        p.targetY = sp.y;
-        p.vx = 0;
-        p.vy = 0;
-        p.falling = false;
-        p.respawnTimer = 0;
-        p.invulnTimer = 0.8;
-      }
-      if (this.mode === 'multi') {
-        this._sendBuildSnapshot();
-      }
-    } else if (nextPhase === MATCH_PHASES.BRAWL) {
-      this.timeLeft = duration ?? BRAWL_DURATION;
-      this.fogProgress = 0;
-      this.bridgeSlam = 1;
-      this.crateSpawnTimer = 4.0;
-      this.mutatorTimer = 14.0;
-      this._spawnFloatingText(WORLD_WIDTH * 0.5, WORLD_HEIGHT * 0.35, 'BRAWL!', '#fde047', 1.6);
-      this.sfx?.horn?.();
-    }
-
-    this.onPhaseChange(nextPhase);
-    if (broadcast && this.mode === 'multi' && this.isHost) {
-      this.onNetSend(MSG.PHASE_CHANGE, { phase: nextPhase, timeLeft: this.timeLeft });
-    }
-    this._emitHud(true);
-  }
-
-  _sendBuildSnapshot() {
-    const mine = [];
-    for (const b of this.blocks.values()) {
-      if (b.owner === this.localSide) {
-        mine.push({ col: b.col, row: b.row, type: b.type, hp: b.hp });
-      }
-    }
-    this.onNetSend(MSG.BUILD_SNAPSHOT, { side: this.localSide, blocks: mine });
-  }
-
-  _snapCameraImmediate() {
-    const target = this._getDesiredCamera();
-    this.camX = target.x;
-    this.camY = target.y;
-    this.camScale = target.scale;
-  }
-
-  _getDesiredCamera() {
-    const padX = 54;
-    const padY = 82;
-
-    if (this.phase === MATCH_PHASES.BUILD) {
-      const islandStartX = this.localSide === 0 ? 0 : (ISLAND_COLS + BRIDGE_COLS) * TILE_SIZE;
-      const islandW = ISLAND_COLS * TILE_SIZE + TILE_SIZE * 0.6;
-      const islandH = ISLAND_ROWS * TILE_SIZE + TILE_SIZE * 0.6;
-      const centerX = islandStartX + ISLAND_COLS * TILE_SIZE * 0.5;
-      const centerY = WORLD_HEIGHT * 0.5;
-      const scaleX = (this.viewW - padX * 1.4) / islandW;
-      const scaleY = (this.viewH - padY * 1.7) / islandH;
-      return {
-        x: centerX,
-        y: centerY + 6,
-        scale: clamp(Math.min(scaleX, scaleY), 0.45, 2.2),
-      };
-    }
-
-    const fullW = WORLD_WIDTH + 90;
-    const fullH = WORLD_HEIGHT + 135;
-    const scaleX = this.viewW / fullW;
-    const scaleY = this.viewH / fullH;
-    let baseScale = clamp(Math.min(scaleX, scaleY), 0.35, 1.85);
-    if (this.phase === MATCH_PHASES.LOBBY) {
-      baseScale *= 0.96;
-    }
-    let targetX = WORLD_WIDTH * 0.5;
-    let targetY = WORLD_HEIGHT * 0.5 + 8;
-
-    if (this.phase === MATCH_PHASES.BRAWL) {
-      const lp = this.players[this.localSide];
-      if (lp) {
-        targetX = lerp(WORLD_WIDTH * 0.5, lp.x, 0.08);
-        targetY = lerp(WORLD_HEIGHT * 0.5 + 8, lp.y, 0.05);
-      }
-    }
-
-    return { x: targetX, y: targetY, scale: baseScale };
-  }
-
-  _screenToWorld(clientX, clientY) {
-    const rect = this.canvas.getBoundingClientRect();
-    const sx = clientX - rect.left;
-    const sy = clientY - rect.top;
-    return {
-      x: (sx - this.viewW * 0.5) / this.camScale + this.camX,
-      y: (sy - this.viewH * 0.5) / this.camScale + this.camY,
-    };
-  }
-
-  // ---------------------------------------------------------------------------
-  // Main Update Loop
-  // ---------------------------------------------------------------------------
-
-  _update(dt) {
+  _loop(ts) {
+    this._rafId = requestAnimationFrame(this._boundLoop);
+    const rawDt = (ts - this._lastFrameTime) / 1000;
+    this._lastFrameTime = ts;
+    const dt = Math.min(0.05, Math.max(0.001, rawDt));
     this.elapsed += dt;
-    this.phaseElapsed += dt;
 
-    // Clouds always drift pleasantly
-    for (const c of this.clouds) {
-      c.x += c.speed * dt;
-      if (c.x > WORLD_WIDTH + 340) {
-        c.x = -320;
-        c.y = Math.random() * (WORLD_HEIGHT + 300) - 150;
-      }
-    }
+    this._updateClouds(dt);
 
-    // Update particles & floating texts even during brief hitstop/reveal
-    this._updateParticles(dt);
-    this._updateFloatingTexts(dt);
-
-    // Camera shake decay
-    if (this.shakeTime > 0) {
-      this.shakeTime = Math.max(0, this.shakeTime - dt);
-    }
-
-    // Hitstop freeze frame for chunky mallet bonks!
     if (this.hitstopTimer > 0) {
-      this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
-      this._updateCamera(dt);
+      this.hitstopTimer -= dt;
+      this._renderScene();
       return;
     }
 
-    // Phase-specific logic
     if (this.phase === MATCH_PHASES.LOBBY) {
-      for (const ch of this.chickens) {
-        ch.bobPhase += dt * 4.2;
-      }
-      for (const p of this.players) {
-        p.walkCycle += dt * 5;
-      }
+      this._updateLobbyAnim(dt);
     } else if (this.phase === MATCH_PHASES.BUILD) {
-      this._updateBuildPhase(dt);
+      this._updateBuild(dt);
     } else if (this.phase === MATCH_PHASES.REVEAL) {
-      this._updateRevealPhase(dt);
+      this._updateReveal(dt);
     } else if (this.phase === MATCH_PHASES.BRAWL) {
-      this._updateBrawlPhase(dt);
+      this._updateBrawl(dt);
     } else if (this.phase === MATCH_PHASES.GAME_OVER) {
-      for (const ch of this.chickens) {
-        ch.bobPhase += dt * 5;
-      }
+      this._updateParticles(dt);
+      this._updatePopTexts(dt);
     }
 
-    // Smooth camera update
+    this._syncPlayerVisuals(dt);
+    this._syncChickenVisuals(dt);
     this._updateCamera(dt);
+    this._renderScene();
 
-    // Network position sync (~20Hz)
-    if (this.mode === 'multi' && (this.phase === MATCH_PHASES.BUILD || this.phase === MATCH_PHASES.BRAWL)) {
-      this.netSyncTimer -= dt;
-      if (this.netSyncTimer <= 0) {
-        this.netSyncTimer = 1 / NET_SYNC_HZ;
+    // Throttled HUD updates
+    this.hudTimer += dt;
+    if (this.hudTimer >= 0.08) {
+      this.hudTimer = 0;
+      this._emitHud();
+    }
+
+    // Multiplayer ~20Hz position sync
+    if (this.mode === 'multi' && (this.phase === MATCH_PHASES.BUILD || this.phase === MATCH_PHASES.BRAWL || this.phase === MATCH_PHASES.REVEAL)) {
+      this.netSyncTimer += dt;
+      if (this.netSyncTimer >= 1 / NET_SYNC_HZ) {
+        this.netSyncTimer = 0;
         this._sendSyncPos();
       }
     }
+  }
 
-    // Throttled HUD updates (~12Hz)
-    this.hudTimer -= dt;
-    if (this.hudTimer <= 0) {
-      this.hudTimer = 0.08;
-      this._emitHud(false);
+  _updateClouds(dt) {
+    for (const c of this.clouds) {
+      c.position.x += c.userData.speed * dt;
+      if (c.position.x > TOTAL_COLS + 18) c.position.x = -18;
     }
   }
 
-  _updateCamera(dt) {
-    const target = this._getDesiredCamera();
-    const rate = this.phase === MATCH_PHASES.REVEAL ? 3.5 : 6.0;
-    const f = 1 - Math.exp(-rate * dt);
-    this.camX = lerp(this.camX, target.x, f);
-    this.camY = lerp(this.camY, target.y, f);
-    this.camScale = lerp(this.camScale, target.scale, f);
+  _updateLobbyAnim() {
+    for (let i = 0; i < 2; i++) {
+      const p = this.players[i];
+      p.walkAnim += 0.06;
+      const rig = this.playerRigs[i];
+      rig.armLPivot.rotation.x = -2.3 + Math.sin(this.elapsed * 5 + i) * 0.45;
+      rig.armRPivot.rotation.x = -0.35 + Math.cos(this.elapsed * 3 + i) * 0.15;
+    }
   }
 
-  _updateBuildPhase(dt) {
-    // Fog stays thick over opponent during Build
-    this.fogProgress = lerp(this.fogProgress, 1, 1 - Math.exp(-8 * dt));
-    this.bridgeSlam = 0;
+  _updateBuild(dt) {
+    if (this.input.camTurn !== 0) {
+      this.rotateCamera(this.input.camTurn * dt * 2.1, 0);
+    }
+    this.matchElapsed += dt;
 
-    // Timer (host or solo authoritative)
     if (this.isHost) {
-      this.timeLeft -= dt;
-      const ceilSec = Math.ceil(this.timeLeft);
-      if (ceilSec <= 5 && ceilSec >= 1 && ceilSec !== this.lastBeepSec) {
-        this.lastBeepSec = ceilSec;
-        this.sfx?.beep?.(ceilSec === 1 ? 1.45 : 1.0);
+      this.timeLeft = Math.max(0, this.timeLeft - dt);
+      const sec = Math.ceil(this.timeLeft);
+      if (sec <= 5 && sec > 0 && sec !== this.countdownLastSec) {
+        this.countdownLastSec = sec;
+        this.sfx?.beep?.(1 + (5 - sec) * 0.12);
       }
       if (this.timeLeft <= 0) {
-        this.timeLeft = 0;
-        this._enterPhase(MATCH_PHASES.REVEAL, REVEAL_DURATION, true);
+        this._enterRevealPhase(true);
         return;
       }
-    } else if (this.timeLeft > 0) {
-      this.timeLeft = Math.max(0, this.timeLeft - dt);
     }
 
-    // Scrap spawning
-    this.scrapSpawnTimer -= dt;
-    if (this.scrapSpawnTimer <= 0) {
-      this.scrapSpawnTimer = SCRAP_SPAWN_INTERVAL;
+    // Spawn scrap cubes
+    this.scrapTimer -= dt;
+    if (this.scrapTimer <= 0) {
+      this.scrapTimer = SCRAP_SPAWN_INTERVAL;
       this._spawnScrapOnIsland(this.localSide);
-      if (this.mode === 'solo') {
-        this._spawnScrapOnIsland(1);
-      }
+      if (this.mode === 'solo') this._spawnScrapOnIsland(1);
     }
 
-    // Update local player movement inside island bounds
-    const lp = this.players[this.localSide];
-    this._updatePlayerTimers(lp, dt);
-    this._applyPlayerMovement(lp, this.input.moveX, this.input.moveY, dt, true);
-    this._updateAim(lp, this.input.moveX, this.input.moveY);
-
-    // Update bot during solo build
+    this._updateLocalPlayer(dt);
     if (this.mode === 'solo') {
       this._updateBotBuild(this.players[1], dt);
     } else {
       this._lerpRemotePlayer(this.players[1 - this.localSide], dt);
     }
-
-    // Update block animations
-    this._updateBlocks(dt);
-
-    // Update scrap pickups (magnet + bob)
     this._updateScrap(dt);
-
-    // Chicken bobbing
-    for (const ch of this.chickens) {
-      ch.bobPhase += dt * 4.5;
-    }
+    this._updateGhostPreview();
+    this._updateParticles(dt);
+    this._updatePopTexts(dt);
   }
 
-  _updateRevealPhase(dt) {
-    this.timeLeft -= dt;
-    const prog = clamp(1 - this.timeLeft / REVEAL_DURATION, 0, 1);
-    this.fogProgress = clamp(1 - easeOutCubic(prog * 1.35), 0, 1);
-    const prevSlam = this.bridgeSlam;
-    this.bridgeSlam = easeOutBack(clamp((prog - 0.12) / 0.55, 0, 1));
-    if (prevSlam < 0.9 && this.bridgeSlam >= 0.9) {
-      // Bridge slam dust!
-      for (let c = ISLAND_COLS; c < ISLAND_COLS + BRIDGE_COLS; c++) {
-        const pos = this._tileCenter(c, BRIDGE_ROW_START + 1);
-        this._spawnBurst(pos.x, pos.y, '#e2e8f0', 8, 'circle');
+  _enterRevealPhase(broadcast = false) {
+    this.phase = MATCH_PHASES.REVEAL;
+    this.phaseDuration = REVEAL_DURATION;
+    this.timeLeft = REVEAL_DURATION;
+    this.ghostMesh.visible = false;
+    this.sfx?.horn?.();
+    this._setBridgeVisible(true, 6);
+    this._emitHud();
+    this.onPhaseChange(this.phase);
+
+    if (this.mode === 'multi') {
+      if (broadcast) {
+        this.onNetSend(MSG.PHASE_CHANGE, { phase: MATCH_PHASES.REVEAL, timeLeft: this.timeLeft });
       }
-      this._addShake(0.25, 6);
-    }
-
-    for (const ch of this.chickens) {
-      ch.bobPhase += dt * 7;
-    }
-    this._updateBlocks(dt);
-
-    if (this.isHost && this.timeLeft <= 0) {
-      this._enterPhase(MATCH_PHASES.BRAWL, BRAWL_DURATION, true);
-    } else if (!this.isHost && this.timeLeft <= 0) {
-      this.timeLeft = 0;
+      this._sendBuildSnapshot();
     }
   }
 
-  _updateBrawlPhase(dt) {
-    this.fogProgress = 0;
-    this.bridgeSlam = 1;
-
-    // Timer
+  _updateReveal(dt) {
     if (this.isHost) {
-      this.timeLeft -= dt;
-      const ceilSec = Math.ceil(this.timeLeft);
-      if (ceilSec <= 5 && ceilSec >= 1 && ceilSec !== this.lastBeepSec) {
-        this.lastBeepSec = ceilSec;
-        this.sfx?.beep?.(ceilSec === 1 ? 1.5 : 1.0);
-      }
+      this.timeLeft = Math.max(0, this.timeLeft - dt);
       if (this.timeLeft <= 0) {
-        this.timeLeft = 0;
-        this._resolveTimeUpWinner();
+        this._enterBrawlPhase(true);
         return;
       }
+    }
 
-      // Crate spawns
-      this.crateSpawnTimer -= dt;
-      if (this.crateSpawnTimer <= 0) {
-        this.crateSpawnTimer = CRATE_SPAWN_INTERVAL;
-        if (this.crates.length < 3) {
-          this._spawnMysteryCrate();
-        }
+    // Animate bridge slamming down & storm wall parting!
+    const progress = clamp(1 - this.timeLeft / REVEAL_DURATION, 0, 1);
+    const slamEase = 1 - Math.pow(1 - Math.min(1, progress * 1.6), 3);
+    for (const t of this.tileMeshes.values()) {
+      if (t.isBridge) {
+        t.group.position.y = (1 - slamEase) * 8;
       }
+    }
+    this.stormWall.position.y = progress * 18;
+    if (progress > 0.85) this.stormWall.visible = false;
 
-      // Mutator cycle
-      this._updateMutatorHost(dt);
-    } else if (this.timeLeft > 0) {
+    this._updateParticles(dt);
+    this._updatePopTexts(dt);
+  }
+
+  _enterBrawlPhase(broadcast = false) {
+    this.phase = MATCH_PHASES.BRAWL;
+    this.phaseDuration = BRAWL_DURATION;
+    this.timeLeft = BRAWL_DURATION;
+    this.stormWall.visible = false;
+    this._setBridgeVisible(true, 0);
+    this._setCrosshairVisible(true);
+    this.camYaw = this.localSide === 0 ? Math.PI / 2 : -Math.PI / 2;
+    this.camPitch = 0.36;
+
+    // Remove remaining scrap cubes cleanly
+    for (const s of this.scrapItems) if (s.mesh) this.entityGroup.remove(s.mesh);
+    this.scrapItems = [];
+
+    // Immediately drop one welcome Mystery Crate on the bridge!
+    if (this.isHost) {
+      this._spawnCrate();
+    }
+
+    this.onPhaseChange(this.phase);
+    this._emitHud();
+    if (broadcast && this.mode === 'multi') {
+      this.onNetSend(MSG.PHASE_CHANGE, { phase: MATCH_PHASES.BRAWL, timeLeft: this.timeLeft });
+    }
+  }
+
+  _updateBrawl(dt) {
+    if (this.input.camTurn !== 0) {
+      this.rotateCamera(this.input.camTurn * dt * 2.35, 0);
+    }
+    this.matchElapsed += dt;
+
+    if (this.isHost) {
       this.timeLeft = Math.max(0, this.timeLeft - dt);
-    }
-
-    // Active mutator timer & ambient fx
-    if (this.activeMutator) {
-      this.activeMutator.timeLeft = Math.max(0, this.activeMutator.timeLeft - dt);
-      if (this.activeMutator.id === 'low_gravity' && Math.random() < dt * 18) {
-        this.particles.push({
-          x: Math.random() * WORLD_WIDTH,
-          y: Math.random() * WORLD_HEIGHT,
-          vx: (Math.random() - 0.5) * 18,
-          vy: -35 - Math.random() * 35,
-          size: 3 + Math.random() * 4,
-          color: '#c084fc',
-          stroke: null,
-          life: 0.9,
-          maxLife: 0.9,
-          gravity: -15,
-          shape: 'circle',
-          rot: 0,
-          vrot: 0,
-        });
+      const sec = Math.ceil(this.timeLeft);
+      if (sec <= 5 && sec > 0 && sec !== this.countdownLastSec) {
+        this.countdownLastSec = sec;
+        this.sfx?.beep?.(1 + (5 - sec) * 0.14);
       }
-      if (this.isHost && this.activeMutator.timeLeft <= 0) {
-        this._clearMutator();
-        if (this.mode === 'multi') {
-          this.onNetSend(MSG.MUTATOR, { id: null });
+
+      // Mutator cycle (every 20s for 10s)
+      if (this.activeMutator) {
+        this.mutatorTimeLeft -= dt;
+        if (this.mutatorTimeLeft <= 0) {
+          this.activeMutator = null;
+          this.mutatorTimeLeft = 0;
+          this.shrinkWarn = false;
+          this._updateTerrainMutatorMaterials();
+          if (this.mode === 'multi') this.onNetSend(MSG.MUTATOR, { mutator: null, duration: 0 });
+        } else if (this.activeMutator.id === 'shrinking_island') {
+          this.shrinkWarn = this.mutatorTimeLeft > 5;
+          const targetLvl = this.mutatorTimeLeft <= 5 ? Math.min(2, this.shrinkLevel + 1) : this.shrinkLevel;
+          if (targetLvl !== this.shrinkLevel && this.mutatorTimeLeft <= 5) {
+            this.shrinkLevel = targetLvl;
+            this._triggerShrinkFall();
+          }
+          this._updateTerrainMutatorMaterials();
+        }
+      } else {
+        this.nextMutatorTimer -= dt;
+        if (this.nextMutatorTimer <= 0) {
+          this.nextMutatorTimer = MUTATOR_INTERVAL;
+          const mut = MUTATORS[Math.floor(Math.random() * MUTATORS.length)];
+          this._activateMutator(mut, MUTATOR_DURATION, true);
         }
       }
+
+      // Mystery crate drop every 15s
+      this.crateTimer -= dt;
+      if (this.crateTimer <= 0) {
+        this.crateTimer = CRATE_SPAWN_INTERVAL;
+        this._spawnCrate();
+      }
+
+      if (this.timeLeft <= 0) {
+        const myP = this.players[this.localSide];
+        const oppP = this.players[1 - this.localSide];
+        let winnerSide = this.localSide;
+        if (oppP.kos > myP.kos) winnerSide = 1 - this.localSide;
+        else if (oppP.kos === myP.kos && oppP.carryingChicken >= 0 && myP.carryingChicken < 0) winnerSide = 1 - this.localSide;
+        this._finishMatch(winnerSide, 'timeout');
+        return;
+      }
     }
 
-    // Local player update
-    const lp = this.players[this.localSide];
-    this._updatePlayerTimers(lp, dt);
-    if (lp.falling) {
-      this._updateVoidFall(lp, dt);
-    } else if (lp.respawnTimer > 0) {
-      lp.respawnTimer -= dt;
-      if (lp.respawnTimer <= 0) {
-        this._respawnPlayer(lp);
-      }
-    } else {
-      this._applyPlayerMovement(lp, this.input.moveX, this.input.moveY, dt, false);
-      this._updateAim(lp, this.input.moveX, this.input.moveY);
-      if (this.input.fireHeld) {
-        this._tryFireWeapon(lp, true);
-      }
-      this._checkPlayerFloorEffects(lp, dt, true);
-      this._checkPlayerVoid(lp, true);
-    }
-
-    // Opponent update (Bot in solo, lerped remote in multi)
-    const opp = this.players[1 - this.localSide];
-    this._updatePlayerTimers(opp, dt);
+    this._updateLocalPlayer(dt);
     if (this.mode === 'solo') {
-      if (opp.falling) {
-        this._updateVoidFall(opp, dt);
-      } else if (opp.respawnTimer > 0) {
-        opp.respawnTimer -= dt;
-        if (opp.respawnTimer <= 0) {
-          this._respawnPlayer(opp);
-        }
-      } else {
-        this._updateBotBrawl(opp, dt);
-        this._checkPlayerFloorEffects(opp, dt, true);
-        this._checkPlayerVoid(opp, true);
-      }
+      this._updateBotBrawl(this.players[1], dt);
     } else {
-      if (opp.falling) {
-        this._updateVoidFall(opp, dt);
-      } else if (opp.respawnTimer > 0) {
-        opp.respawnTimer -= dt;
-        if (opp.respawnTimer <= 0) {
-          this._respawnPlayer(opp);
-        }
-      } else {
-        this._lerpRemotePlayer(opp, dt);
-      }
+      this._lerpRemotePlayer(this.players[1 - this.localSide], dt);
     }
 
-    // Soft player-vs-player bump so they don't stack invisibly
-    if (!lp.falling && !opp.falling && lp.respawnTimer <= 0 && opp.respawnTimer <= 0) {
-      const dx = opp.x - lp.x;
-      const dy = opp.y - lp.y;
-      const d = Math.hypot(dx, dy);
-      const minD = PLAYER_RADIUS * 1.95;
-      if (d > 0.01 && d < minD) {
-        const nx = dx / d;
-        const ny = dy / d;
-        const push = (minD - d) * 0.5;
-        if (this.mode === 'solo') {
-          lp.x -= nx * push;
-          lp.y -= ny * push;
-          opp.x += nx * push;
-          opp.y += ny * push;
-        } else {
-          lp.x -= nx * push;
-          lp.y -= ny * push;
-        }
-        // Dash bump bonus!
-        if (lp.dashTimer > 0) {
-          this._applyKnockback(opp, nx * 240, ny * 240, lp.side, null, true);
-        } else if (this.mode === 'solo' && opp.dashTimer > 0) {
-          this._applyKnockback(lp, -nx * 240, -ny * 240, opp.side, null, true);
-        }
-      }
-    }
-
-    // Update blocks, crates, projectiles, peels, wind cones, mallet swings, chickens
-    this._updateBlocks(dt);
     this._updateCrates(dt);
     this._updateProjectiles(dt);
     this._updatePeels(dt);
-    this._updateWindCones(dt);
-    this._updateMalletSwings(dt);
     this._updateChickens(dt);
-  }
+    this._updateFallingTiles(dt);
+    this._updateTrapdoors(dt);
+    this._updateParticles(dt);
+    this._updatePopTexts(dt);
 
-  _updateMutatorHost(dt) {
-    if (this.shrinkWarn) {
-      this.shrinkWarnTimer -= dt;
-      if (this.shrinkWarnTimer <= 0) {
-        this.shrinkWarn = false;
-        this.shrinkLevel = this.pendingShrinkTarget;
-        this._addShake(0.35, 8);
-        this.sfx?.breakBlock?.();
-        this._spawnFloatingText(WORLD_WIDTH * 0.5, WORLD_HEIGHT * 0.25, 'EDGES DROPPED!', '#f87171', 1.25);
-      }
-    }
-
-    if (this.activeMutator) return;
-
-    this.mutatorTimer -= dt;
-    if (this.mutatorTimer <= 0) {
-      this.mutatorTimer = MUTATOR_INTERVAL;
-      const pool = MUTATORS.filter((m) => m.id !== this.lastMutatorId);
-      const chosen = pool[Math.floor(Math.random() * pool.length)] || MUTATORS[0];
-      if (chosen) {
-        this._activateMutator(chosen, MUTATOR_DURATION, true);
-      }
+    // Hold-to-fire rapid fire!
+    if (this.input.fireHeld) {
+      this.triggerFire();
     }
   }
 
-  _activateMutator(def, duration, broadcast) {
-    this.lastMutatorId = def.id;
-    this.activeMutator = {
-      id: def.id,
-      name: def.name,
-      banner: def.banner,
-      color: def.color,
-      icon: def.icon,
-      timeLeft: duration,
-      duration,
-    };
+  _activateMutator(mut, duration, broadcast = false) {
+    this.activeMutator = mut;
+    this.mutatorTimeLeft = duration;
+    this.shrinkWarn = mut?.id === 'shrinking_island';
     this.sfx?.mutatorAlert?.();
-    this._addShake(0.3, 5);
-    this._spawnFloatingText(WORLD_WIDTH * 0.5, WORLD_HEIGHT * 0.2, def.banner || def.name.toUpperCase(), def.color, 1.35);
-
-    if (def.id === 'shrinking_island') {
-      this.pendingShrinkTarget = 1;
-      this.shrinkWarn = true;
-      this.shrinkWarnTimer = 1.8;
+    this._updateTerrainMutatorMaterials();
+    if (broadcast && this.mode === 'multi') {
+      this.onNetSend(MSG.MUTATOR, { mutator: mut, duration });
     }
-
-    if (broadcast && this.mode === 'multi' && this.isHost) {
-      this.onNetSend(MSG.MUTATOR, { id: def.id, duration });
-    }
-    this._emitHud(true);
   }
 
-  _clearMutator() {
-    if (this.activeMutator && this.activeMutator.id === 'shrinking_island') {
-      this.shrinkLevel = 0;
-      this.shrinkWarn = false;
-      this.pendingShrinkTarget = 0;
+  _triggerShrinkFall() {
+    for (const t of this.tileMeshes.values()) {
+      if (t.isBridge || t.fell) continue;
+      if (!isTileWalkableBase(t.col, t.row, this.phase, this.shrinkLevel)) {
+        t.fell = true;
+        this.fallingTiles.push({ tile: t, vy: -1 });
+      }
     }
-    this.activeMutator = null;
-    this._emitHud(true);
+    this._addShake(0.35, 0.45);
+  }
+
+  _updateFallingTiles(dt) {
+    for (let i = this.fallingTiles.length - 1; i >= 0; i--) {
+      const f = this.fallingTiles[i];
+      f.vy -= GRAVITY * 0.7 * dt;
+      f.tile.group.position.y += f.vy * dt;
+      f.tile.group.rotation.x += dt * 1.1;
+      if (f.tile.group.position.y < -18) {
+        f.tile.group.visible = false;
+        this.fallingTiles.splice(i, 1);
+      }
+    }
+  }
+
+  _updateTerrainMutatorMaterials() {
+    const isIce = this.activeMutator?.id === 'slippery_ice';
+    for (const t of this.tileMeshes.values()) {
+      if (t.isBridge || t.isPed || !t.baseMats) continue;
+      let topMat = isIce ? this.iceTopMat : t.defaultTopMat;
+      if (this.shrinkWarn && !isTileWalkableBase(t.col, t.row, this.phase, this.shrinkLevel + 1)) {
+        topMat = this.warnTopMat;
+      }
+      t.baseMats[2] = topMat;
+    }
   }
 
   // ---------------------------------------------------------------------------
-  // Player Physics, Movement & Collisions
+  // Building & Voxel Block Mechanics
   // ---------------------------------------------------------------------------
 
-  _updatePlayerTimers(p, dt) {
+  _getBuildTarget() {
+    const p = this.players[this.localSide];
+    if (!p) return null;
+    const fx = Math.sin(this.camYaw);
+    const fz = Math.cos(this.camYaw);
+    const col = Math.floor(p.x + fx * 1.35);
+    const row = Math.floor(p.z + fz * 1.35);
+    if (!isTileOnIsland(col, row, this.localSide)) return null;
+
+    if (this.removeMode) {
+      for (let lv = MAX_BUILD_HEIGHT - 1; lv >= 0; lv--) {
+        if (this.blocks.has(bKey(col, row, lv))) return { col, row, level: lv };
+      }
+      return null;
+    }
+    // Find lowest empty stack slot up to MAX_BUILD_HEIGHT
+    for (let lv = 0; lv < MAX_BUILD_HEIGHT; lv++) {
+      if (!this.blocks.has(bKey(col, row, lv))) return { col, row, level: lv };
+    }
+    return null;
+  }
+
+  _canPlaceBlockAt(side, col, row, level, type) {
+    if (level < 0 || level >= MAX_BUILD_HEIGHT) return false;
+    if (!isTileOnIsland(col, row, side)) return false;
+    const ped = getPedestalTile(side);
+    if (col === ped.col && row === ped.row) return false;
+    if (this.blocks.has(bKey(col, row, level))) return false;
+    const def = BLOCKS[type];
+    if (!def) return false;
+    if (this.players[side].scrap < def.cost) return false;
+    // Prevent placing directly inside player's body cube
+    const p = this.players[side];
+    if (def.solid) {
+      const overlapX = Math.abs(p.x - (col + 0.5)) < 0.72;
+      const overlapZ = Math.abs(p.z - (row + 0.5)) < 0.72;
+      const overlapY = p.y < level + 0.9 && p.y + PLAYER_HEIGHT > level + 0.1;
+      if (overlapX && overlapZ && overlapY) return false;
+    }
+    return true;
+  }
+
+  _updateGhostPreview() {
+    if (this.phase !== MATCH_PHASES.BUILD) {
+      this.ghostMesh.visible = false;
+      return;
+    }
+    const target = this._getBuildTarget();
+    if (!target) {
+      this.ghostMesh.visible = false;
+      return;
+    }
+    const { col, row, level } = target;
+    this.ghostMesh.visible = true;
+    this.ghostMesh.position.set(col + 0.5, level + 0.5, row + 0.5);
+    const valid = this.removeMode
+      ? this.blocks.has(bKey(col, row, level))
+      : this._canPlaceBlockAt(this.localSide, col, row, level, this.selectedBlock);
+    this.ghostMesh.material.color.setHex(
+      this.removeMode ? 0xff4d6d : valid ? 0x38ef7d : 0xff4d6d
+    );
+  }
+
+  _applyBuildOrRemove(col, row, level) {
+    const p = this.players[this.localSide];
+    const key = bKey(col, row, level);
+
+    if (this.removeMode) {
+      const blk = this.blocks.get(key);
+      if (!blk || blk.owner !== this.localSide) return;
+      const refund = Math.max(1, Math.floor((BLOCKS[blk.type]?.cost || 1) * 0.5));
+      p.scrap += refund;
+      this._removeBlock(key, true);
+      this._spawnPopText(col + 0.5, level + 1.1, row + 0.5, `+${refund}`, '#ffe047');
+      this.sfx?.breakBlock?.();
+      if (this.mode === 'multi') {
+        this.onNetSend(MSG.BLOCK_UPDATE, { action: 'remove', col, row, level });
+      }
+      this._emitHud();
+      return;
+    }
+
+    const type = this.selectedBlock;
+    if (!this._canPlaceBlockAt(this.localSide, col, row, level, type)) return;
+    p.scrap -= BLOCKS[type].cost;
+    this._placeBlock(col, row, level, type, this.localSide);
+    this._spawnBurst(col + 0.5, level + 0.5, row + 0.5, BLOCKS[type].color, 7, 3.2);
+    this._spawnPopText(col + 0.5, level + 1.2, row + 0.5, BLOCKS[type].shortName, '#ffffff');
+    this.sfx?.placeBlock?.();
+    if (this.mode === 'multi') {
+      this.onNetSend(MSG.BLOCK_UPDATE, { action: 'place', col, row, level, blockType: type, owner: this.localSide });
+    }
+    this._emitHud();
+  }
+
+  _placeBlock(col, row, level, type, owner) {
+    const key = bKey(col, row, level);
+    const old = this.blocks.get(key);
+    if (old?.mesh) this.entityGroup.remove(old.mesh);
+
+    const def = BLOCKS[type] || BLOCKS.cardboard;
+    const isOwnerView = owner === this.localSide;
+    let mesh;
+
+    if (type === 'trapdoor') {
+      // Flush sneaky floor trapdoor! Identical to grass for opponent!
+      mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(0.99, 0.14, 0.99),
+        isOwnerView ? this.blockMats.trapdoorOwner : this.blockMats.trapdoorEnemy
+      );
+      mesh.position.set(col + 0.5, level + 0.03, row + 0.5);
+    } else if (type === 'slime') {
+      mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(0.98, 0.24, 0.98),
+        this.blockMats.slime
+      );
+      mesh.position.set(col + 0.5, level + 0.12, row + 0.5);
+    } else if (type === 'spring') {
+      mesh = new THREE.Group();
+      const base = new THREE.Mesh(
+        new THREE.BoxGeometry(0.88, 0.12, 0.88),
+        new THREE.MeshStandardMaterial({ color: 0x3f4756 })
+      );
+      base.position.y = 0.06;
+      const coil = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.26, 0.26, 0.22, 8),
+        new THREE.MeshStandardMaterial({ color: 0xffd23f, metalness: 0.4 })
+      );
+      coil.position.y = 0.22;
+      const cap = new THREE.Mesh(
+        new THREE.BoxGeometry(0.9, 0.12, 0.9),
+        this.blockMats.springTop
+      );
+      cap.position.y = 0.36;
+      mesh.add(base, coil, cap);
+      mesh.position.set(col + 0.5, level, row + 0.5);
+    } else {
+      mesh = new THREE.Mesh(this.blockGeo, this.blockMats[type] || this.blockMats.cardboard);
+      mesh.position.set(col + 0.5, level + 0.5, row + 0.5);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+    }
+
+    mesh.userData.blockInfo = { col, row, level, key };
+    this.entityGroup.add(mesh);
+
+    this.blocks.set(key, {
+      key,
+      col,
+      row,
+      level,
+      type,
+      owner,
+      hp: def.maxHp,
+      maxHp: def.maxHp,
+      trapState: 'closed', // 'closed' | 'open'
+      trapTimer: 0,
+      mesh,
+    });
+  }
+
+  _removeBlock(key, withBurst = false) {
+    const blk = this.blocks.get(key);
+    if (!blk) return;
+    if (withBurst) {
+      this._spawnBurst(blk.col + 0.5, blk.level + 0.5, blk.row + 0.5, BLOCKS[blk.type]?.color || 0xd49a5a, 10, 4.5);
+    }
+    if (blk.mesh) this.entityGroup.remove(blk.mesh);
+    this.blocks.delete(key);
+  }
+
+  _damageBlock(blk, dmg, broadcast = true) {
+    if (!blk || blk.type === 'trapdoor') return;
+    blk.hp -= dmg;
+    if (blk.mesh) {
+      blk.mesh.scale.set(1.12, 0.88, 1.12);
+      setTimeout(() => {
+        if (blk.mesh) blk.mesh.scale.set(1, 1, 1);
+      }, 90);
+    }
+    if (blk.hp <= 0) {
+      this._removeBlock(blk.key, true);
+      this.sfx?.breakBlock?.();
+      if (broadcast && this.mode === 'multi') {
+        this.onNetSend(MSG.BLOCK_UPDATE, { action: 'remove', col: blk.col, row: blk.row, level: blk.level });
+      }
+    }
+  }
+
+  _updateTrapdoors(dt) {
+    for (const blk of [...this.blocks.values()]) {
+      if (blk.type !== 'trapdoor' || blk.trapState !== 'open') continue;
+      blk.trapTimer -= dt;
+      if (blk.trapTimer <= 0) {
+        this._removeBlock(blk.key, false);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Movement, Jumping & Collision Physics (3D Voxel!)
+  // ---------------------------------------------------------------------------
+
+  _inputToWorldDir(ix, iy) {
+    // Camera-relative Fortnite/Minecraft movement!
+    const forwardX = Math.sin(this.camYaw);
+    const forwardZ = Math.cos(this.camYaw);
+    const rightX = -Math.cos(this.camYaw);
+    const rightZ = Math.sin(this.camYaw);
+    const x = rightX * ix + forwardX * -iy;
+    const z = rightZ * ix + forwardZ * -iy;
+    return { x, z };
+  }
+
+  _updateLocalPlayer(dt) {
+    const p = this.players[this.localSide];
+    const mv = this._inputToWorldDir(this.input.moveX, this.input.moveY);
+    p.yaw = this.camYaw;
+    this._applyPlayerPhysics(p, mv.x, mv.z, dt, true);
+  }
+
+  _applyPlayerPhysics(p, moveX, moveZ, dt, isLocal) {
+    if (p.respawnTimer > 0) {
+      p.respawnTimer -= dt;
+      if (p.respawnTimer <= 0) {
+        const sp = getSpawnPos(p.side);
+        p.x = sp.x / TILE_SIZE;
+        p.y = 0.6;
+        p.z = sp.y / TILE_SIZE;
+        p.vx = p.vy = p.vz = 0;
+        p.falling = false;
+        p.invulnTimer = 1.4;
+      }
+      return;
+    }
+
+    if (p.falling) {
+      p.vy -= GRAVITY * dt;
+      p.y += p.vy * dt;
+      p.fallTimer -= dt;
+      if (p.fallTimer <= 0) {
+        p.falling = false;
+        p.respawnTimer = RESPAWN_TIME;
+      }
+      return;
+    }
+
     p.fireCooldown = Math.max(0, p.fireCooldown - dt);
     p.dashCooldown = Math.max(0, p.dashCooldown - dt);
-    p.dashTimer = Math.max(0, p.dashTimer - dt);
-    p.invulnTimer = Math.max(0, p.invulnTimer - dt);
-    p.slipTimer = Math.max(0, p.slipTimer - dt);
     p.bigHeadTimer = Math.max(0, p.bigHeadTimer - dt);
-    p.hitFlash = Math.max(0, p.hitFlash - dt);
-    p.slimeTimer = Math.max(0, p.slimeTimer - dt);
-    p.squelchCooldown = Math.max(0, p.squelchCooldown - dt);
-    p.springCooldown = Math.max(0, p.springCooldown - dt);
-    p.mattressCooldown = Math.max(0, p.mattressCooldown - dt);
-    p.lastAttackerTimer = Math.max(0, p.lastAttackerTimer - dt);
-    if (p.lastAttackerTimer <= 0) p.lastAttacker = -1;
-    // Spring squash/stretch back to 1
-    p.squashX = lerp(p.squashX, 1, 1 - Math.exp(-12 * dt));
-    p.squashY = lerp(p.squashY, 1, 1 - Math.exp(-12 * dt));
-  }
+    p.slipTimer = Math.max(0, p.slipTimer - dt);
+    p.invulnTimer = Math.max(0, p.invulnTimer - dt);
+    p.swingTimer = Math.max(0, p.swingTimer - dt);
+    p.slimeSfxTimer = Math.max(0, p.slimeSfxTimer - dt);
+    p.squash += (1 - p.squash) * Math.min(1, dt * 14);
 
-  _updateAim(p, moveX, moveY) {
-    if (p.side === this.localSide && this.input.aimActive) {
-      const m = Math.hypot(this.input.aimX, this.input.aimY);
-      if (m > 0.15) {
-        p.aimAngle = Math.atan2(this.input.aimY, this.input.aimX);
-        p.aimX = Math.cos(p.aimAngle);
-        p.aimY = Math.sin(p.aimAngle);
+    // Check floor modifiers (slime, spring, trapdoor)
+    const curCol = Math.floor(p.x);
+    const curRow = Math.floor(p.z);
+    let speedMult = 1;
+    let onSlime = false;
+    const floorBlk = this.blocks.get(bKey(curCol, curRow, Math.max(0, Math.floor(p.y + 0.05))));
+    if (floorBlk && p.y <= floorBlk.level + 0.45) {
+      if (floorBlk.type === 'slime' && floorBlk.owner !== p.side) {
+        speedMult = 0.35;
+        onSlime = true;
+        if (p.slimeSfxTimer <= 0 && (Math.abs(moveX) > 0.1 || Math.abs(moveZ) > 0.1)) {
+          p.slimeSfxTimer = 0.45;
+          this.sfx?.squelch?.();
+        }
+      } else if (floorBlk.type === 'spring' && p.grounded) {
+        const launchDirX = Math.sin(p.yaw);
+        const launchDirZ = Math.cos(p.yaw);
+        p.vx = launchDirX * 14;
+        p.vz = launchDirZ * 14;
+        p.vy = JUMP_VELOCITY * 1.45;
+        p.grounded = false;
+        p.squash = 1.4;
+        this.sfx?.boing?.();
+        this._spawnPopText(p.x, p.y + 1.6, p.z, 'YEET!', '#ffd23f');
+      } else if (floorBlk.type === 'trapdoor' && floorBlk.owner !== p.side && this.phase === MATCH_PHASES.BRAWL) {
+        floorBlk.trapState = 'open';
+        floorBlk.trapTimer = 2.5;
+        if (floorBlk.mesh) {
+          floorBlk.mesh.rotation.x = Math.PI * 0.48;
+          floorBlk.mesh.position.y -= 0.28;
+        }
+        this.sfx?.trapdoorFall?.();
+        this._spawnPopText(p.x, p.y + 1.4, p.z, 'TRAP!', '#ff4d6d');
+        this._triggerVoidFall(p);
         return;
       }
     }
-    const mm = Math.hypot(moveX, moveY);
-    if (mm > 0.15) {
-      p.aimAngle = Math.atan2(moveY, moveX);
-      p.aimX = Math.cos(p.aimAngle);
-      p.aimY = Math.sin(p.aimAngle);
-    }
-  }
 
-  _applyPlayerMovement(p, moveX, moveY, dt, buildClamp) {
-    const mutId = this.activeMutator ? this.activeMutator.id : null;
-    const isIce = mutId === 'slippery_ice' && !buildClamp;
-    const isLowG = mutId === 'low_gravity' && !buildClamp;
-    const isTurbo = mutId === 'turbo_speed' && !buildClamp;
-
-    let speedMult = 1.0;
-    if (isTurbo) speedMult *= 1.55;
-    if (p.slimeTimer > 0 && !buildClamp) speedMult *= 0.35;
     if (p.carryingChicken >= 0) speedMult *= 0.92;
+    if (this.activeMutator?.id === 'turbo_speed') speedMult *= 1.55;
 
-    const maxSpeed = PLAYER_BASE_SPEED * speedMult;
+    const baseSpeed = PLAYER_BASE_SPEED * CFG_SPEED_SCALE * speedMult;
+    const isIce = this.activeMutator?.id === 'slippery_ice';
+    const isLowGrav = this.activeMutator?.id === 'low_gravity';
 
-    if (p.slipTimer > 0) {
-      // Hilarious helpless banana spin slide!
-      p.vx = lerp(p.vx, p.slipVx, 1 - Math.exp(-2 * dt));
-      p.vy = lerp(p.vy, p.slipVy, 1 - Math.exp(-2 * dt));
-      p.slipVx *= Math.pow(0.28, dt);
-      p.slipVy *= Math.pow(0.28, dt);
-      p.aimAngle += dt * 16;
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-    } else if (p.dashTimer > 0) {
-      p.vx = p.dashDirX * DASH_SPEED * (isTurbo ? 1.2 : 1.0);
-      p.vy = p.dashDirY * DASH_SPEED * (isTurbo ? 1.2 : 1.0);
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      if (Math.random() < 0.75) {
-        this.particles.push({
-          x: p.x,
-          y: p.y + 8,
-          vx: -p.dashDirX * 40 + (Math.random() - 0.5) * 30,
-          vy: -p.dashDirY * 40 + (Math.random() - 0.5) * 30,
-          size: 5 + Math.random() * 4,
-          color: '#ffffff',
-          stroke: INK,
-          life: 0.25,
-          maxLife: 0.25,
-          gravity: 0,
-          shape: 'circle',
-          rot: 0,
-          vrot: 0,
-        });
+    if (p.dashTimer > 0) {
+      p.dashTimer -= dt;
+      p.vx = p.dashDirX * DASH_SPEED * CFG_SPEED_SCALE;
+      p.vz = p.dashDirZ * DASH_SPEED * CFG_SPEED_SCALE;
+    } else if (p.slipTimer > 0) {
+      // Spinning banana peel slip!
+      p.vx *= Math.pow(0.86, dt * 60);
+      p.vz *= Math.pow(0.86, dt * 60);
+    } else {
+      const targetVx = moveX * baseSpeed;
+      const targetVz = moveZ * baseSpeed;
+      const accel = isIce ? 2.8 : isLowGrav ? 4.8 : onSlime ? 10 : 16;
+      p.vx += (targetVx - p.vx) * Math.min(1, dt * accel);
+      p.vz += (targetVz - p.vz) * Math.min(1, dt * accel);
+    }
+
+    // Horizontal step + solid voxel block collision & mattress bounce!
+    const nextX = p.x + p.vx * dt;
+    const nextZ = p.z + p.vz * dt;
+    const hitX = this._findSolidBlockAt(nextX, p.y, p.z);
+    if (hitX) {
+      if (hitX.type === 'mattress') {
+        p.vx = -Math.sign(p.vx || 1) * Math.max(8, Math.abs(p.vx) * 1.45);
+        p.vy = Math.max(p.vy, 5.5);
+        p.grounded = false;
+        this.sfx?.boing?.();
+        this._spawnPopText(hitX.col + 0.5, hitX.level + 1.3, hitX.row + 0.5, 'BOING!', '#ff74b7');
+      } else {
+        p.vx = 0;
       }
     } else {
-      const accel = isIce ? 4.2 : isLowG ? 7.5 : 14.5;
-      const drag = isIce ? 1.35 : isLowG ? 3.2 : 10.5;
-      const targetVx = moveX * maxSpeed;
-      const targetVy = moveY * maxSpeed;
-      const hasInput = Math.hypot(moveX, moveY) > 0.08;
-      const rate = hasInput ? accel : drag;
-      const f = 1 - Math.exp(-rate * dt);
-      p.vx = lerp(p.vx, targetVx, f);
-      p.vy = lerp(p.vy, targetVy, f);
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
+      p.x = nextX;
     }
 
-    const spd = Math.hypot(p.vx, p.vy);
-    if (spd > 15) {
-      p.walkCycle += dt * (spd / 28);
-    }
-
-    // Clamp cleanly to own island during BUILD so you never accidentally fall while building
-    if (buildClamp) {
-      const minCol = p.side === 0 ? 0 : ISLAND_COLS + BRIDGE_COLS;
-      const maxCol = minCol + ISLAND_COLS;
-      p.x = clamp(p.x, minCol * TILE_SIZE + PLAYER_RADIUS + 2, maxCol * TILE_SIZE - PLAYER_RADIUS - 2);
-      p.y = clamp(p.y, PLAYER_RADIUS + 2, ISLAND_ROWS * TILE_SIZE - PLAYER_RADIUS - 2);
-    }
-
-    // Resolve collisions against solid blocks
-    this._resolveSolidBlockCollisions(p, !buildClamp);
-  }
-
-  _lerpRemotePlayer(rp, dt) {
-    if (!rp.hasNetTarget) return;
-    const f = 1 - Math.exp(-15 * dt);
-    const prevX = rp.x;
-    const prevY = rp.y;
-    rp.x = lerp(rp.x, rp.targetX, f);
-    rp.y = lerp(rp.y, rp.targetY, f);
-    const moved = Math.hypot(rp.x - prevX, rp.y - prevY) / Math.max(dt, 0.001);
-    if (moved > 15) rp.walkCycle += dt * (moved / 28);
-  }
-
-  _resolveSolidBlockCollisions(p, allowMattressBounce) {
-    const r = p.bigHeadTimer > 0 ? PLAYER_RADIUS * 1.15 : PLAYER_RADIUS;
-    const minC = Math.floor((p.x - r - 4) / TILE_SIZE);
-    const maxC = Math.floor((p.x + r + 4) / TILE_SIZE);
-    const minR = Math.floor((p.y - r - 4) / TILE_SIZE);
-    const maxR = Math.floor((p.y + r + 4) / TILE_SIZE);
-
-    for (let row = minR; row <= maxR; row++) {
-      for (let col = minC; col <= maxC; col++) {
-        const b = this.blocks.get(tileKey(col, row));
-        if (!b) continue;
-        const def = BLOCKS[b.type];
-        if (!def || !def.solid) continue;
-
-        const rx = col * TILE_SIZE;
-        const ry = row * TILE_SIZE;
-        const closestX = clamp(p.x, rx, rx + TILE_SIZE);
-        const closestY = clamp(p.y, ry, ry + TILE_SIZE);
-        const dx = p.x - closestX;
-        const dy = p.y - closestY;
-        const dSq = dx * dx + dy * dy;
-        if (dSq < r * r) {
-          let nx = 0;
-          let ny = 0;
-          let overlap = 0;
-          if (dSq > 0.0001) {
-            const d = Math.sqrt(dSq);
-            nx = dx / d;
-            ny = dy / d;
-            overlap = r - d;
-          } else {
-            // Inside box fallback: push toward nearest edge
-            const dl = Math.abs(p.x - rx);
-            const dr = Math.abs(rx + TILE_SIZE - p.x);
-            const dt2 = Math.abs(p.y - ry);
-            const db = Math.abs(ry + TILE_SIZE - p.y);
-            const m = Math.min(dl, dr, dt2, db);
-            if (m === dl) { nx = -1; overlap = dl + r; }
-            else if (m === dr) { nx = 1; overlap = dr + r; }
-            else if (m === dt2) { ny = -1; overlap = dt2 + r; }
-            else { ny = 1; overlap = db + r; }
-          }
-          p.x += nx * overlap;
-          p.y += ny * overlap;
-
-          // Bouncy mattress ricochet!
-          if (allowMattressBounce && b.type === 'mattress' && p.mattressCooldown <= 0) {
-            const impactSpeed = Math.hypot(p.vx, p.vy);
-            if (impactSpeed > 75 || p.dashTimer > 0) {
-              const mutMult = this.activeMutator?.id === 'low_gravity' ? 1.4 : 1.0;
-              const bounceSpeed = 430 * mutMult;
-              p.vx = nx * bounceSpeed;
-              p.vy = ny * bounceSpeed;
-              p.dashTimer = 0;
-              p.mattressCooldown = 0.22;
-              p.squashX = Math.abs(nx) > 0.5 ? 0.65 : 1.35;
-              p.squashY = Math.abs(ny) > 0.5 ? 0.65 : 1.35;
-              b.wobbleTimer = 0.42;
-              this.sfx?.boing?.();
-              this._spawnFloatingText(p.x, p.y - 24, 'BOING!', '#f472b6', 1.15);
-              this._spawnBurst(closestX, closestY, '#f9a8d4', 8, 'circle');
-              if (this.mode === 'multi' && p.side === this.localSide) {
-                this.onNetSend(MSG.BLOCK_UPDATE, { action: 'wobble', col: b.col, row: b.row });
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  _checkPlayerFloorEffects(p, dt, authoritative) {
-    const { col, row } = worldToGrid(p.x, p.y);
-    const b = this.blocks.get(tileKey(col, row));
-    if (!b) return;
-
-    if (b.type === 'slime' && b.owner !== p.side) {
-      p.slimeTimer = 0.2;
-      if (p.squelchCooldown <= 0 && Math.hypot(p.vx, p.vy) > 30) {
-        p.squelchCooldown = 0.55;
-        this.sfx?.squelch?.();
-        const pos = this._tileCenter(col, row);
-        this._spawnBurst(p.x, p.y + 8, '#84cc16', 3, 'bubble');
-        if (Math.random() < 0.35) {
-          this._spawnFloatingText(pos.x, pos.y - 16, 'SQUELCH!', '#a3e635', 0.85);
-        }
-      }
-    } else if (b.type === 'spring' && p.springCooldown <= 0) {
-      // Launch forward in movement or aim direction!
-      let lx = p.vx;
-      let ly = p.vy;
-      if (Math.hypot(lx, ly) < 35) {
-        lx = Math.cos(p.aimAngle);
-        ly = Math.sin(p.aimAngle);
+    const hitZ = this._findSolidBlockAt(p.x, p.y, nextZ);
+    if (hitZ) {
+      if (hitZ.type === 'mattress') {
+        p.vz = -Math.sign(p.vz || 1) * Math.max(8, Math.abs(p.vz) * 1.45);
+        p.vy = Math.max(p.vy, 5.5);
+        p.grounded = false;
+        this.sfx?.boing?.();
+        this._spawnPopText(hitZ.col + 0.5, hitZ.level + 1.3, hitZ.row + 0.5, 'BOING!', '#ff74b7');
       } else {
-        const m = Math.hypot(lx, ly);
-        lx /= m;
-        ly /= m;
+        p.vz = 0;
       }
-      const mutMult = this.activeMutator?.id === 'low_gravity' ? 1.35 : 1.0;
-      p.vx = lx * 575 * mutMult;
-      p.vy = ly * 575 * mutMult;
-      p.dashTimer = 0;
-      p.springCooldown = 0.55;
-      p.squashX = 0.72;
-      p.squashY = 1.38;
-      b.coilTimer = 0.45;
-      b.wobbleTimer = 0.35;
-      this.sfx?.boing?.();
-      this._spawnFloatingText(p.x, p.y - 24, 'YEET!', '#fde047', 1.25);
-      this._spawnBurst(p.x, p.y + 6, '#facc15', 10, 'star');
-      if (this.mode === 'multi' && authoritative) {
-        this.onNetSend(MSG.BLOCK_UPDATE, { action: 'wobble', col: b.col, row: b.row });
+    } else {
+      p.z = nextZ;
+    }
+
+    // Vertical gravity & landing on island or stacked voxel blocks!
+    const grav = isLowGrav ? GRAVITY * 0.55 : GRAVITY;
+    p.vy -= grav * dt;
+    p.y += p.vy * dt;
+
+    const supportY = this._getSupportHeight(p.x, p.y, p.z);
+    if (supportY !== null && p.y <= supportY && p.vy <= 0) {
+      p.y = supportY;
+      p.vy = 0;
+      if (!p.grounded) p.squash = 0.78;
+      p.grounded = true;
+    } else if (supportY === null || p.y > supportY + 0.06) {
+      p.grounded = false;
+    }
+
+    // Keep player inside own island during BUILD
+    if (this.phase === MATCH_PHASES.BUILD) {
+      const minC = p.side === 0 ? 0.35 : ISLAND_COLS + BRIDGE_COLS + 0.35;
+      const maxC = p.side === 0 ? ISLAND_COLS - 0.35 : TOTAL_COLS - 0.35;
+      p.x = clamp(p.x, minC, maxC);
+      p.z = clamp(p.z, 0.35, ISLAND_ROWS - 0.35);
+      if (p.y < 0) {
+        p.y = 0;
+        p.vy = 0;
+        p.grounded = true;
       }
-    } else if (b.type === 'trapdoor' && authoritative) {
-      if (b.owner !== p.side && b.state === 'idle') {
-        b.state = 'open';
-        b.openTimer = 2.5;
-        const pos = this._tileCenter(col, row);
-        this.sfx?.trapdoorFall?.();
-        this._spawnFloatingText(pos.x, pos.y - 18, Math.random() < 0.5 ? 'TRAP!' : 'WHOOPS!', '#ff4d6d', 1.35);
-        this._spawnBurst(pos.x, pos.y, '#1b1f3b', 12, 'rect');
-        if (this.mode === 'multi') {
-          this.onNetSend(MSG.BLOCK_UPDATE, { action: 'open', col: b.col, row: b.row });
+    } else if (p.y < -1.8) {
+      // Fell into the void!
+      this._triggerVoidFall(p);
+    }
+
+    // Walk cycle animation
+    const speed = Math.hypot(p.vx, p.vz);
+    if (speed > 0.3 && p.grounded) p.walkAnim += dt * speed * 2.1;
+
+    if (isLocal && p.slipTimer > 0 && Math.random() < dt * 8) {
+      this._spawnBurst(p.x, p.y + 1.4, p.z, 0xffe047, 1, 1.5);
+    }
+  }
+
+  _findSolidBlockAt(x, y, z) {
+    const minC = Math.floor(x - PLAYER_HALF);
+    const maxC = Math.floor(x + PLAYER_HALF);
+    const minR = Math.floor(z - PLAYER_HALF);
+    const maxR = Math.floor(z + PLAYER_HALF);
+    for (let c = minC; c <= maxC; c++) {
+      for (let r = minR; r <= maxR; r++) {
+        for (let lv = 0; lv < MAX_BUILD_HEIGHT; lv++) {
+          const blk = this.blocks.get(bKey(c, r, lv));
+          if (!blk || !BLOCKS[blk.type]?.solid) continue;
+          // Player can stand ON TOP of a block (y >= lv + 0.85)
+          if (y < lv + 0.82 && y + PLAYER_HEIGHT > lv + 0.08) {
+            return blk;
+          }
         }
-        this._startVoidFall(p, 'trapdoor', true);
-      } else if (b.state === 'open') {
-        this._startVoidFall(p, 'trapdoor', true);
       }
     }
+    return null;
   }
 
-  _checkPlayerVoid(p, authoritative) {
-    if (p.falling || p.respawnTimer > 0) return;
-    const { col, row } = worldToGrid(p.x, p.y);
-    const b = this.blocks.get(tileKey(col, row));
-    if (b && b.type === 'trapdoor' && b.state === 'open') {
-      this._startVoidFall(p, 'trapdoor', authoritative);
-      return;
+  _getSupportHeight(x, y, z) {
+    let best = null;
+    const col = Math.floor(x);
+    const row = Math.floor(z);
+    // Check base terrain under player footprint
+    for (let ox = -1; ox <= 1; ox += 2) {
+      for (let oz = -1; oz <= 1; oz += 2) {
+        const tc = Math.floor(x + ox * (PLAYER_HALF * 0.6));
+        const tr = Math.floor(z + oz * (PLAYER_HALF * 0.6));
+        if (isTileWalkableBase(tc, tr, this.phase, this.shrinkLevel)) {
+          best = 0;
+        }
+      }
     }
-    if (!isTileWalkableBase(col, row, this.phase, this.shrinkLevel)) {
-      this._startVoidFall(p, 'void', authoritative);
+    // Check top of solid stacked blocks
+    for (let lv = MAX_BUILD_HEIGHT - 1; lv >= 0; lv--) {
+      const blk = this.blocks.get(bKey(col, row, lv));
+      if (blk && BLOCKS[blk.type]?.solid && y >= lv + 0.72) {
+        const top = lv + 1.0;
+        if (best === null || top > best) best = top;
+      }
     }
+    return best;
   }
 
-  _startVoidFall(p, cause, broadcast) {
+  _triggerVoidFall(p) {
     if (p.falling || p.respawnTimer > 0) return;
     p.falling = true;
-    p.fallTimer = 0.55;
-    p.fallStartX = p.x;
-    p.fallStartY = p.y;
-    p.fallCause = cause;
-    p.dashTimer = 0;
-    p.slipTimer = 0;
-
-    // Drop any carried chicken cleanly onto nearest safe point (or return)
-    this._dropCarriedChicken(p, broadcast);
-
-    const killerSide = 1 - p.side;
-    const kp = this.players[killerSide];
-    if (kp) {
-      kp.kos += 1;
-    }
-
+    p.fallTimer = 0.65;
+    p.vy = -5.5;
     this.sfx?.splashVoid?.();
-    this._addShake(0.32, 7);
-    this._spawnBurst(p.x, p.y, '#ffffff', 14, 'circle');
-    const shout = cause === 'trapdoor' ? 'BYE!' : Math.random() < 0.5 ? 'SPLASH!' : 'BYE!';
-    this._spawnFloatingText(p.x, p.y - 16, shout, '#38bdf8', 1.35);
+    this._spawnPopText(p.x, Math.max(0.5, p.y + 1.2), p.z, 'SPLASH!', '#38bdf8');
 
-    if (broadcast && this.mode === 'multi') {
-      this.onNetSend(MSG.VOID_KO, {
-        victim: p.side,
-        cause,
-        killerKos: kp ? kp.kos : 0,
-      });
+    // Drop stolen chicken if carrying
+    if (p.carryingChicken >= 0) {
+      this._dropChicken(p.carryingChicken, clamp(p.x, 1, TOTAL_COLS - 1), clamp(p.z, 1, TOTAL_ROWS - 1));
+      p.carryingChicken = -1;
     }
 
-    // Win check: 3 Void KOs!
-    if (kp && kp.kos >= VOID_KO_TO_WIN && (this.mode === 'solo' || this.isHost)) {
-      this._finishMatch(killerSide, `${VOID_KO_TO_WIN} VOID KOs!`, true);
-    }
-    this._emitHud(true);
-  }
-
-  _updateVoidFall(p, dt) {
-    p.fallTimer -= dt;
-    if (p.fallTimer <= 0) {
-      p.falling = false;
-      p.respawnTimer = Math.max(0.2, RESPAWN_TIME - 0.55);
-    }
-  }
-
-  _respawnPlayer(p) {
-    const sp = this._safeSpawnPos(p.side);
-    p.x = sp.x;
-    p.y = sp.y;
-    p.targetX = sp.x;
-    p.targetY = sp.y;
-    p.vx = 0;
-    p.vy = 0;
-    p.invulnTimer = 1.6;
-    p.slipTimer = 0;
-    p.falling = false;
-    p.weapon = 'plunger';
-    p.ammo = Infinity;
-    p.squashX = 1.35;
-    p.squashY = 0.65;
-    this._spawnBurst(p.x, p.y, TEAM_COLORS[p.side].light, 12, 'star');
-  }
-
-  _tryDash(p) {
-    if (p.dashCooldown > 0 || p.slipTimer > 0) return false;
-    let dx = this.input.moveX;
-    let dy = this.input.moveY;
-    if (p.side !== this.localSide || Math.hypot(dx, dy) < 0.15) {
-      dx = Math.cos(p.aimAngle);
-      dy = Math.sin(p.aimAngle);
-    } else {
-      const m = Math.hypot(dx, dy);
-      dx /= m;
-      dy /= m;
-    }
-    p.dashDirX = dx;
-    p.dashDirY = dy;
-    p.dashTimer = DASH_DURATION;
-    p.dashCooldown = DASH_COOLDOWN;
-    p.squashX = 1.35;
-    p.squashY = 0.72;
-    this.sfx?.whoosh?.();
-    this._spawnBurst(p.x, p.y + 8, '#ffffff', 6, 'circle');
-    return true;
-  }
-
-  _applyKnockback(target, kvx, kvy, attackerSide, effect, broadcast) {
-    const mutMult = this.activeMutator?.id === 'low_gravity' ? 2.1 : 1.0;
-    const fx = kvx * mutMult;
-    const fy = kvy * mutMult;
-    target.vx += fx;
-    target.vy += fy;
-    target.lastAttacker = attackerSide;
-    target.lastAttackerTimer = 4.0;
-    target.hitFlash = 0.16;
-
-    if (effect === 'bighead') {
-      target.bigHeadTimer = WEAPONS.bighead?.inflateDuration ?? 6;
-      this.sfx?.squeak?.();
-      this._spawnFloatingText(target.x, target.y - 28, 'BIG HEAD!', '#f472b6', 1.2);
-    } else if (effect === 'slip') {
-      target.slipTimer = 1.1;
-      target.slipVx = fx;
-      target.slipVy = fy;
-      this.sfx?.bananaSlip?.();
-      this._spawnFloatingText(target.x, target.y - 24, 'SLIP!', '#fde047', 1.15);
-    } else if (effect === 'bonk') {
-      this.sfx?.bonk?.();
-      this.hitstopTimer = 0.05;
-      this._addShake(0.24, 9);
-      this._spawnFloatingText(target.x, target.y - 26, 'BONK!', '#ff9f1c', 1.3);
-      this._dropCarriedChicken(target, broadcast);
-    } else if (effect === 'tornado') {
-      if (Math.hypot(fx, fy) > 150) {
-        this._dropCarriedChicken(target, broadcast);
+    const opp = this.players[1 - p.side];
+    if (this.phase === MATCH_PHASES.BRAWL && opp) {
+      opp.kos += 1;
+      if (this.mode === 'multi' && p.side === this.localSide) {
+        this.onNetSend(MSG.VOID_KO, { fallenSide: p.side, killerKos: opp.kos });
+      }
+      if (this.isHost && opp.kos >= VOID_KO_TO_WIN) {
+        this._finishMatch(opp.side, 'void_ko');
       }
     }
-
-    if (broadcast && this.mode === 'multi') {
-      this.onNetSend(MSG.HIT, {
-        target: target.side,
-        attacker: attackerSide,
-        kvx: fx,
-        kvy: fy,
-        effect,
-      });
-    }
+    this._emitHud();
   }
 
   // ---------------------------------------------------------------------------
-  // Building & Scrap
+  // Scrap, Crates & Chickens
   // ---------------------------------------------------------------------------
-
-  _getBuildTargetTile(p) {
-    const reach = TILE_SIZE * 0.95;
-    const tx = p.x + Math.cos(p.aimAngle) * reach;
-    const ty = p.y + Math.sin(p.aimAngle) * reach;
-    let g = worldToGrid(tx, ty);
-    if (!isTileOnIsland(g.col, g.row, p.side)) {
-      g = worldToGrid(p.x, p.y);
-    }
-    if (!isTileOnIsland(g.col, g.row, p.side)) return null;
-    return g;
-  }
-
-  _canPlaceBlock(side, col, row, blockId) {
-    const def = BLOCKS[blockId];
-    const p = this.players[side];
-    if (!def || !p) return { ok: false, reason: 'INVALID' };
-    if (!isTileOnIsland(col, row, side)) return { ok: false, reason: 'OUT' };
-    if (this.blocks.has(tileKey(col, row))) return { ok: false, reason: 'OCCUPIED' };
-    const ped = getPedestalTile(side);
-    if (col === ped.col && row === ped.row) return { ok: false, reason: 'PEDESTAL' };
-    if (p.scrap < def.cost) return { ok: false, reason: 'NO SCRAP!' };
-
-    // Don't trap player inside a solid block
-    if (def.solid) {
-      const rx = col * TILE_SIZE;
-      const ry = row * TILE_SIZE;
-      const cx = clamp(p.x, rx, rx + TILE_SIZE);
-      const cy = clamp(p.y, ry, ry + TILE_SIZE);
-      if (Math.hypot(p.x - cx, p.y - cy) < PLAYER_RADIUS - 1) {
-        return { ok: false, reason: 'BLOCKED' };
-      }
-    }
-    return { ok: true, reason: '' };
-  }
-
-  _tryPlaceBlock(side, col, row, blockId, isLocal) {
-    const check = this._canPlaceBlock(side, col, row, blockId);
-    const pos = this._tileCenter(col, row);
-    if (!check.ok) {
-      if (isLocal && check.reason === 'NO SCRAP!') {
-        this._spawnFloatingText(pos.x, pos.y - 10, 'NEED SCRAP!', '#ff6b6b', 0.9);
-      } else if (isLocal && check.reason === 'PEDESTAL') {
-        this._spawnFloatingText(pos.x, pos.y - 10, 'CHICKEN SPOT!', '#fde047', 0.85);
-      }
-      return false;
-    }
-
-    const def = BLOCKS[blockId];
-    const p = this.players[side];
-    p.scrap -= def.cost;
-    const key = tileKey(col, row);
-    this.blocks.set(key, {
-      col,
-      row,
-      key,
-      owner: side,
-      type: blockId,
-      hp: def.maxHp,
-      maxHp: def.maxHp,
-      wobble: 0.45,
-      wobbleTimer: 0.28,
-      state: 'idle',
-      openTimer: 0,
-      coilTimer: 0,
-      hurtFlash: 0,
-      createdAt: this.elapsed,
-    });
-
-    if (isLocal || this.phase !== MATCH_PHASES.BUILD) {
-      this.sfx?.placeBlock?.();
-      this._spawnBurst(pos.x, pos.y, '#e2e8f0', 8, 'circle');
-      this._spawnFloatingText(pos.x, pos.y - 18, def.shortName || def.name, def.color || '#ffffff', 0.95);
-    }
-
-    if (isLocal) {
-      this._emitHud(true);
-    }
-    return true;
-  }
-
-  _tryRemoveBlock(side, col, row, isLocal) {
-    const key = tileKey(col, row);
-    const b = this.blocks.get(key);
-    if (!b || b.owner !== side) return false;
-    const def = BLOCKS[b.type];
-    const refund = Math.max(1, Math.floor((def?.cost ?? 1) * 0.5));
-    this.players[side].scrap = Math.min(99, this.players[side].scrap + refund);
-    this.blocks.delete(key);
-    const pos = this._tileCenter(col, row);
-    if (isLocal) {
-      this.sfx?.breakBlock?.();
-      this._spawnBurst(pos.x, pos.y, def?.color || '#d6b48a', 8, 'rect');
-      this._spawnFloatingText(pos.x, pos.y - 16, `+${refund} SCRAP`, '#fde047', 0.9);
-      this._emitHud(true);
-    }
-    return true;
-  }
-
-  _damageBlock(b, amount, broadcast) {
-    if (!b || b.type === 'trapdoor') return;
-    b.hp -= amount;
-    b.hurtFlash = 0.16;
-    b.wobbleTimer = 0.22;
-    const pos = this._tileCenter(b.col, b.row);
-    if (b.hp <= 0) {
-      this._spawnBlockBreakParticles(b);
-      this.sfx?.breakBlock?.();
-      this.blocks.delete(b.key);
-    } else {
-      this._spawnBurst(pos.x, pos.y, '#ffffff', 4, 'circle');
-    }
-    if (broadcast && this.mode === 'multi') {
-      this.onNetSend(MSG.BLOCK_UPDATE, {
-        action: 'damage',
-        col: b.col,
-        row: b.row,
-        hp: b.hp,
-      });
-    }
-  }
-
-  _spawnBlockBreakParticles(b) {
-    const def = BLOCKS[b.type];
-    const pos = this._tileCenter(b.col, b.row);
-    const color = def?.color || '#d9a066';
-    this._spawnBurst(pos.x, pos.y, color, 14, 'confetti');
-  }
-
-  _updateBlocks(dt) {
-    for (const [key, b] of this.blocks.entries()) {
-      if (b.wobbleTimer > 0) b.wobbleTimer = Math.max(0, b.wobbleTimer - dt);
-      if (b.coilTimer > 0) b.coilTimer = Math.max(0, b.coilTimer - dt);
-      if (b.hurtFlash > 0) b.hurtFlash = Math.max(0, b.hurtFlash - dt);
-      if (b.type === 'trapdoor' && b.state === 'open') {
-        b.openTimer -= dt;
-        if (b.openTimer <= 0) {
-          this.blocks.delete(key);
-        }
-      }
-    }
-  }
 
   _spawnScrapOnIsland(side) {
     let count = 0;
-    for (const s of this.scrapItems) {
-      if (s.side === side) count++;
-    }
+    for (const s of this.scrapItems) if (s.side === side) count++;
     if (count >= MAX_SCRAP) return;
     const ped = getPedestalTile(side);
-    const spawnPos = getSpawnPos(side);
-    const minSpawnDist = TILE_SIZE * 1.6;
+    const sp = getSpawnPos(side);
+    const spX = sp.x / TILE_SIZE;
+    const spZ = sp.y / TILE_SIZE;
     const baseCol = side === 0 ? 0 : ISLAND_COLS + BRIDGE_COLS;
-    for (let attempt = 0; attempt < 24; attempt++) {
+    for (let i = 0; i < 24; i++) {
       const col = baseCol + Math.floor(Math.random() * ISLAND_COLS);
       const row = Math.floor(Math.random() * ISLAND_ROWS);
       if (col === ped.col && row === ped.row) continue;
-      if (this.blocks.has(tileKey(col, row))) continue;
-      const pos = this._tileCenter(col, row);
-      if (dist(pos.x, pos.y, spawnPos.x, spawnPos.y) < minSpawnDist) continue;
-      const jx = pos.x + (Math.random() - 0.5) * 16;
-      const jy = pos.y + (Math.random() - 0.5) * 16;
-      this.scrapItems.push({
-        id: this._nextEntityId++,
-        side,
-        x: jx,
-        y: jy,
-        bobPhase: Math.random() * Math.PI * 2,
-        value: 1,
-        spawnPop: 0.01,
-      });
+      if (dist2(col + 0.5, row + 0.5, spX, spZ) < 1.65) continue;
+      if (this.blocks.has(bKey(col, row, 0))) continue;
+      const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(0.36, 0.36, 0.36),
+        new THREE.MeshStandardMaterial({
+          color: 0xffd23f,
+          emissive: 0xffa600,
+          emissiveIntensity: 0.48,
+          roughness: 0.25,
+          metalness: 0.35,
+        })
+      );
+      mesh.position.set(col + 0.5, 0.48, row + 0.5);
+      mesh.castShadow = true;
+      this.entityGroup.add(mesh);
+      this.scrapItems.push({ side, x: col + 0.5, z: row + 0.5, bob: Math.random() * 6, mesh });
       return;
     }
   }
@@ -1960,410 +1956,428 @@ export class GameEngine {
   _updateScrap(dt) {
     for (let i = this.scrapItems.length - 1; i >= 0; i--) {
       const s = this.scrapItems[i];
-      s.bobPhase += dt * 4.5;
-      s.spawnPop = Math.min(1, s.spawnPop + dt * 5);
-
-      const ownerPlayer = this.players[s.side];
-      if (!ownerPlayer) continue;
-      const d = dist(ownerPlayer.x, ownerPlayer.y, s.x, s.y);
-      if (d < 56) {
-        const pull = 280 * dt;
-        const nx = (ownerPlayer.x - s.x) / Math.max(d, 0.01);
-        const ny = (ownerPlayer.y - s.y) / Math.max(d, 0.01);
-        s.x += nx * pull;
-        s.y += ny * pull;
+      s.bob += dt * 4.2;
+      s.mesh.rotation.y += dt * 2.4;
+      s.mesh.position.y = 0.42 + Math.sin(s.bob) * 0.14;
+      const p = this.players[s.side];
+      if (!p) continue;
+      const d = dist2(p.x, p.z, s.x, s.z);
+      if (d < 1.9) {
+        s.x += (p.x - s.x) * Math.min(1, dt * 8);
+        s.z += (p.z - s.z) * Math.min(1, dt * 8);
+        s.mesh.position.x = s.x;
+        s.mesh.position.z = s.z;
       }
-      if (d < 24) {
-        ownerPlayer.scrap += s.value;
-        if (s.side === this.localSide) {
-          this.sfx?.scrapPickup?.();
-          this._spawnFloatingText(s.x, s.y - 10, '+1', '#fde047', 0.95);
-          this._spawnBurst(s.x, s.y, '#fde047', 6, 'star');
-          this._emitHud(true);
-        }
+      if (d < 0.72) {
+        p.scrap += 1;
+        this.entityGroup.remove(s.mesh);
         this.scrapItems.splice(i, 1);
+        if (p.side === this.localSide) {
+          this.sfx?.scrapPickup?.();
+          this._spawnPopText(p.x, p.y + 1.35, p.z, '+1', '#ffe047');
+        }
       }
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Mystery Crates & Weapons
-  // ---------------------------------------------------------------------------
-
-  _spawnMysteryCrate() {
-    const col = ISLAND_COLS + Math.floor(Math.random() * BRIDGE_COLS);
-    const row = BRIDGE_ROW_START + Math.floor(Math.random() * BRIDGE_ROWS);
-    const pos = this._tileCenter(col, row);
-    const crate = {
-      id: this._nextEntityId++,
-      x: pos.x + (Math.random() - 0.5) * 14,
-      y: pos.y + (Math.random() - 0.5) * 14,
-      z: 240,
-      vz: 0,
-      landed: false,
-      bobPhase: 0,
-      life: 24,
-    };
-    this.crates.push(crate);
-    if (this.mode === 'multi' && this.isHost) {
-      this.onNetSend(MSG.CRATE_SPAWN, { id: crate.id, x: crate.x, y: crate.y });
+  _spawnCrate() {
+    const col = ISLAND_COLS + 0.8 + Math.random() * (BRIDGE_COLS - 1.6);
+    const row = BRIDGE_ROW_START + 0.6 + Math.random() * (BRIDGE_ROW_END - BRIDGE_ROW_START - 0.2);
+    const weaponPool = WEAPON_LIST.filter((w) => w !== 'plunger');
+    const weaponId = weaponPool[Math.floor(Math.random() * weaponPool.length)];
+    const id = this._nextEntityId++;
+    this._createCrateObj(id, col, row, weaponId);
+    if (this.mode === 'multi') {
+      this.onNetSend(MSG.CRATE_SPAWN, { id, col, row, weaponId });
     }
+  }
+
+  _createCrateObj(id, x, z, weaponId) {
+    const g = new THREE.Group();
+    const box = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.75, 0.75), this.blockMats.crate);
+    box.castShadow = true;
+    g.add(box);
+    // Cute voxel parachute
+    const chute = new THREE.Mesh(
+      new THREE.BoxGeometry(1.5, 0.25, 1.5),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffd23f, emissiveIntensity: 0.15 })
+    );
+    chute.position.y = 1.4;
+    g.add(chute);
+    g.position.set(x, 8.5, z);
+    this.entityGroup.add(g);
+    this.crates.push({ id, x, y: 8.5, z, weaponId, landed: false, mesh: g, chute });
   }
 
   _updateCrates(dt) {
     for (let i = this.crates.length - 1; i >= 0; i--) {
       const c = this.crates[i];
-      c.bobPhase += dt * 4;
-      c.life -= dt;
       if (!c.landed) {
-        c.vz += 180 * dt;
-        c.z -= Math.min(c.vz, 130) * dt;
-        if (c.z <= 0) {
-          c.z = 0;
+        c.y -= 3.8 * dt;
+        if (c.y <= 0.45) {
+          c.y = 0.45;
           c.landed = true;
-          this._spawnBurst(c.x, c.y, '#fde047', 8, 'circle');
+          c.chute.visible = false;
         }
       } else {
-        for (const p of this.players) {
-          if (p.falling || p.respawnTimer > 0) continue;
-          if (this.mode === 'multi' && p.side !== this.localSide) continue;
-          if (dist(p.x, p.y, c.x, c.y) < PLAYER_RADIUS + 20) {
-            const pick = SPECIAL_WEAPONS[Math.floor(Math.random() * SPECIAL_WEAPONS.length)] || 'banana';
-            const def = WEAPONS[pick];
-            p.weapon = pick;
-            p.ammo = def?.ammo ?? 5;
-            this.sfx?.crateOpen?.();
-            this._spawnBurst(c.x, c.y, def?.color || '#fde047', 16, 'confetti');
-            this._spawnFloatingText(p.x, p.y - 30, (def?.name || pick).toUpperCase() + '!', def?.color || '#fde047', 1.15);
-            if (this.mode === 'multi') {
-              this.onNetSend(MSG.PICKUP_CRATE, { id: c.id, side: p.side, weapon: pick });
-            }
-            this.crates.splice(i, 1);
-            this._emitHud(true);
-            break;
-          }
-        }
+        c.mesh.rotation.y += dt * 1.4;
       }
-      if (c.life <= 0) {
-        this.crates.splice(i, 1);
+      c.mesh.position.set(c.x, c.y + (c.landed ? Math.sin(this.elapsed * 4 + c.id) * 0.1 : 0), c.z);
+
+      if (!c.landed) continue;
+      for (const p of this.players) {
+        if (p.falling || p.respawnTimer > 0) continue;
+        if (dist2(p.x, p.z, c.x, c.z) < 0.9 && Math.abs(p.y) < 1.2) {
+          this._grantWeapon(p, c.weaponId);
+          this.entityGroup.remove(c.mesh);
+          this.crates.splice(i, 1);
+          if (this.mode === 'multi' && p.side === this.localSide) {
+            this.onNetSend(MSG.PICKUP_CRATE, { id: c.id, side: p.side, weaponId: c.weaponId });
+          }
+          break;
+        }
       }
     }
   }
 
-  _tryFireWeapon(p, isAuthoritative) {
-    if (p.fireCooldown > 0 || p.slipTimer > 0 || p.falling || p.respawnTimer > 0) return false;
-    const def = WEAPONS[p.weapon] || WEAPONS.plunger;
-    p.fireCooldown = def.cooldown ?? 0.35;
+  _grantWeapon(p, weaponId) {
+    const def = WEAPONS[weaponId];
+    if (!def) return;
+    p.weapon = weaponId;
+    p.ammo = def.ammo;
+    if (p.side === this.localSide) {
+      this.sfx?.crateOpen?.();
+      this._spawnPopText(p.x, p.y + 1.8, p.z, `${def.shortName}!`, def.color);
+    }
+    this._spawnBurst(p.x, p.y + 0.7, p.z, def.color, 10, 4);
+    this._emitHud();
+  }
 
-    this._spawnWeaponAttack(p, p.weapon, p.x, p.y, p.aimAngle, isAuthoritative);
+  _updateChickens(dt) {
+    for (const ch of this.chickens) {
+      if (ch.state === 'dropped') {
+        ch.dropTimer -= dt;
+        if (ch.dropTimer <= 0) {
+          this._returnChickenToPedestal(ch.side);
+          continue;
+        }
+      }
+      if (ch.state === 'carried') continue;
 
-    if (isAuthoritative && this.mode === 'multi') {
-      this.onNetSend(MSG.FIRE, {
-        side: p.side,
-        weapon: p.weapon,
-        x: p.x,
-        y: p.y,
-        angle: p.aimAngle,
-      });
+      const ownerPed = getPedestalTile(ch.side);
+      for (const p of this.players) {
+        if (p.falling || p.respawnTimer > 0) continue;
+        if (dist2(p.x, p.z, ch.x, ch.z) < 0.9 && Math.abs(p.y - ch.y) < 1.3) {
+          if (p.side === ch.side) {
+            // Return own dropped chicken!
+            if (ch.state === 'dropped') {
+              this._returnChickenToPedestal(ch.side);
+              this.sfx?.squeak?.();
+              this._spawnPopText(p.x, p.y + 1.7, p.z, 'SAVED!', '#38ef7d');
+            }
+          } else if (p.carryingChicken < 0) {
+            // Steal opponent's chicken!
+            ch.state = 'carried';
+            ch.carrier = p.side;
+            p.carryingChicken = ch.side;
+            this.sfx?.squeak?.();
+            this._spawnPopText(p.x, p.y + 1.9, p.z, 'SQUEAK!', '#ffe047');
+            if (this.mode === 'multi' && p.side === this.localSide) {
+              this.onNetSend(MSG.CHICKEN_EVENT, { action: 'pickup', chickenSide: ch.side, bySide: p.side });
+            }
+          }
+        }
+      }
+      // Also check chicken capture win!
+      if (ch.state === 'pedestal') {
+        ch.x = ownerPed.col + 0.5;
+        ch.z = ownerPed.row + 0.5;
+      }
     }
 
-    if (p.weapon !== 'plunger' && Number.isFinite(p.ammo)) {
+    // Check if either player brought stolen chicken back to home pedestal!
+    for (const p of this.players) {
+      if (p.carryingChicken < 0) continue;
+      const myPed = getPedestalTile(p.side);
+      if (dist2(p.x, p.z, myPed.col + 0.5, myPed.row + 0.5) < 1.05 && Math.abs(p.y) < 1.2) {
+        if (this.isHost) {
+          this._finishMatch(p.side, 'chicken');
+        }
+      }
+    }
+  }
+
+  _dropChicken(side, x, z) {
+    const ch = this.chickens[side];
+    if (!ch) return;
+    ch.state = 'dropped';
+    ch.carrier = -1;
+    ch.x = x;
+    ch.y = 0;
+    ch.z = z;
+    ch.dropTimer = 6.0;
+    this.scene.add(this.chickenMeshes[side]);
+  }
+
+  _returnChickenToPedestal(side) {
+    const ch = this.chickens[side];
+    const ped = getPedestalTile(side);
+    if (!ch) return;
+    ch.state = 'pedestal';
+    ch.carrier = -1;
+    ch.x = ped.col + 0.5;
+    ch.y = 0;
+    ch.z = ped.row + 0.5;
+    this.scene.add(this.chickenMeshes[side]);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Weapons & Projectiles (All 5 Goofy 3D Weapons!)
+  // ---------------------------------------------------------------------------
+
+  _tryFireWeapon(p, isLocal) {
+    if (p.fireCooldown > 0) return;
+    const def = WEAPONS[p.weapon] || WEAPONS.plunger;
+    p.fireCooldown = this.activeMutator?.id === 'turbo_speed' ? def.cooldown * 0.72 : def.cooldown;
+    p.swingTimer = 0.25;
+
+    let dirX = Math.sin(p.yaw);
+    let dirZ = Math.cos(p.yaw);
+
+    // Gentle mobile-friendly aim assist toward enemy within ~22° cone!
+    const opp = this.players[1 - p.side];
+    if (isLocal && opp && !opp.falling && opp.respawnTimer <= 0) {
+      const toX = opp.x - p.x;
+      const toZ = opp.z - p.z;
+      const d = Math.hypot(toX, toZ);
+      if (d > 0.5 && d < 16) {
+        const dot = (toX / d) * dirX + (toZ / d) * dirZ;
+        if (dot > 0.92) {
+          dirX = toX / d;
+          dirZ = toZ / d;
+        }
+      }
+    }
+
+    this._executeWeaponFire(p, p.weapon, dirX, dirZ, true);
+
+    if (p.ammo !== Infinity && Number.isFinite(p.ammo)) {
       p.ammo -= 1;
       if (p.ammo <= 0) {
         p.weapon = 'plunger';
         p.ammo = Infinity;
       }
     }
-    this._emitHud(true);
-    return true;
+    this._emitHud();
   }
 
-  _spawnWeaponAttack(p, weaponId, x, y, angle, isAuthoritative) {
+  _executeWeaponFire(p, weaponId, dirX, dirZ, broadcast) {
     const def = WEAPONS[weaponId] || WEAPONS.plunger;
-    const isGiant = this.activeMutator?.id === 'giant_projectiles';
-    const sizeMult = isGiant ? 2.3 : 1.0;
-    const kbMult = isGiant ? 1.45 : 1.0;
+    const giant = this.activeMutator?.id === 'giant_projectiles';
+    const scale = giant ? 2.2 : 1.0;
 
-    p.squashX = 0.85;
-    p.squashY = 1.18;
+    if (broadcast && this.mode === 'multi' && p.side === this.localSide) {
+      this.onNetSend(MSG.FIRE, { side: p.side, weaponId, x: p.x, y: p.y, z: p.z, dirX, dirZ });
+    }
 
-    const muzzleX = x + Math.cos(angle) * (PLAYER_RADIUS + 8);
-    const muzzleY = y + Math.sin(angle) * (PLAYER_RADIUS + 8);
-
-    if (weaponId === 'plunger') {
-      this.sfx?.pop?.();
-      const spd = def.speed ?? 490;
-      const range = def.range ?? 340;
-      this.projectiles.push({
-        id: this._nextEntityId++,
-        owner: p.side,
-        authoritative: isAuthoritative,
-        weapon: 'plunger',
-        x: muzzleX,
-        y: muzzleY,
-        vx: Math.cos(angle) * spd,
-        vy: Math.sin(angle) * spd,
-        radius: 8 * sizeMult,
-        life: range / spd,
-        maxLife: range / spd,
-        dmg: def.damage ?? 1,
-        knockback: (def.knockback ?? 210) * kbMult,
-        big: isGiant,
-        angle,
-        spin: 0,
-      });
-    } else if (weaponId === 'tornado') {
-      this.sfx?.whoosh?.();
-      this.windCones.push({
-        owner: p.side,
-        authoritative: isAuthoritative,
-        x: x + Math.cos(angle) * 14,
-        y: y + Math.sin(angle) * 14,
-        angle,
-        range: (def.range ?? 195) * (isGiant ? 1.25 : 1.0),
-        coneAngle: def.coneAngle ?? 1.0,
-        life: def.duration ?? 0.35,
-        maxLife: def.duration ?? 0.35,
-        knockback: (def.knockback ?? 420) * kbMult,
-      });
-      this._addShake(0.14, 3);
-    } else if (weaponId === 'banana') {
-      this.sfx?.pop?.();
-      const spd = def.speed ?? 370;
-      const range = def.range ?? 285;
-      this.projectiles.push({
-        id: this._nextEntityId++,
-        owner: p.side,
-        authoritative: isAuthoritative,
-        weapon: 'banana',
-        x: muzzleX,
-        y: muzzleY,
-        vx: Math.cos(angle) * spd,
-        vy: Math.sin(angle) * spd,
-        radius: 10 * sizeMult,
-        life: range / spd,
-        maxLife: range / spd,
-        dmg: def.damage ?? 1,
-        knockback: (def.knockback ?? 160) * kbMult,
-        big: isGiant,
-        angle,
-        spin: 12,
-      });
-    } else if (weaponId === 'mallet') {
-      this.sfx?.whoosh?.();
-      const range = (def.range ?? 78) * (isGiant ? 1.3 : 1.0);
-      const arcAngle = def.arcAngle ?? 2.1;
-      const swing = {
-        owner: p.side,
-        x,
-        y,
-        angle,
-        range,
-        arcAngle,
-        life: 0.22,
-        maxLife: 0.22,
-      };
-      this.malletSwings.push(swing);
-
-      if (isAuthoritative) {
-        // Hit blocks in arc
-        const bDmg = def.blockDamage ?? 2;
-        for (const b of Array.from(this.blocks.values())) {
-          if (b.type === 'trapdoor') continue;
-          const pos = this._tileCenter(b.col, b.row);
-          const dx = pos.x - x;
-          const dy = pos.y - y;
-          const d = Math.hypot(dx, dy);
-          if (d <= range + TILE_SIZE * 0.45) {
-            const diff = Math.abs(normalizeAngle(Math.atan2(dy, dx) - angle));
-            if (diff <= arcAngle * 0.55) {
-              this._damageBlock(b, bDmg, true);
-            }
-          }
-        }
-        // Hit enemies in arc
-        const kb = (def.knockback ?? 480) * kbMult;
-        for (const target of this.players) {
-          if (target.side === p.side || target.falling || target.respawnTimer > 0 || target.invulnTimer > 0) continue;
-          const dx = target.x - x;
-          const dy = target.y - y;
-          const d = Math.hypot(dx, dy);
-          const tr = target.bigHeadTimer > 0 ? PLAYER_RADIUS * 1.45 : PLAYER_RADIUS;
-          if (d <= range + tr) {
-            const diff = Math.abs(normalizeAngle(Math.atan2(dy, dx) - angle));
-            if (diff <= arcAngle * 0.58) {
-              const nx = Math.cos(Math.atan2(dy, dx));
-              const ny = Math.sin(Math.atan2(dy, dx));
-              this._applyKnockback(target, nx * kb, ny * kb, p.side, 'bonk', true);
-              this._spawnBurst(target.x, target.y, '#ff9f1c', 12, 'star');
-            }
-          }
+    if (weaponId === 'mallet') {
+      this.sfx?.bonk?.();
+      this._addShake(0.18, 0.28);
+      this._spawnBurst(p.x + dirX * 1.3, p.y + 0.7, p.z + dirZ * 1.3, 0xff8fab, 8, 4);
+      // Smash blocks in front!
+      for (const blk of [...this.blocks.values()]) {
+        const d = dist2(p.x + dirX * 1.0, p.z + dirZ * 1.0, blk.col + 0.5, blk.row + 0.5);
+        if (d < 1.35 && Math.abs(blk.level - p.y) < 1.6) {
+          this._damageBlock(blk, def.blockDamage || 2, p.side === this.localSide);
         }
       }
-    } else if (weaponId === 'bighead') {
-      this.sfx?.squeak?.();
-      const spd = def.speed ?? 560;
-      const range = def.range ?? 460;
-      this.projectiles.push({
-        id: this._nextEntityId++,
-        owner: p.side,
-        authoritative: isAuthoritative,
-        weapon: 'bighead',
-        x: muzzleX,
-        y: muzzleY,
-        vx: Math.cos(angle) * spd,
-        vy: Math.sin(angle) * spd,
-        radius: 9 * sizeMult,
-        life: range / spd,
-        maxLife: range / spd,
-        dmg: def.damage ?? 0,
-        knockback: (def.knockback ?? 170) * kbMult,
-        big: isGiant,
-        angle,
-        spin: 0,
-      });
+      // Launch rival!
+      const opp = this.players[1 - p.side];
+      if (opp && !opp.falling && opp.respawnTimer <= 0 && dist2(p.x + dirX * 0.9, p.z + dirZ * 0.9, opp.x, opp.z) < 1.65) {
+        this._applyHit(opp, dirX, dirZ, def.knockback * CFG_SPEED_SCALE, weaponId, 0);
+        this.hitstopTimer = 0.04;
+        this._spawnPopText(opp.x, opp.y + 1.8, opp.z, 'BONK!', '#ff8fab');
+      }
+      return;
     }
+
+    if (weaponId === 'tornado') {
+      this.sfx?.whoosh?.();
+      // Expanding cyan 3D wind ring projectile!
+      const mesh = new THREE.Mesh(
+        new THREE.TorusGeometry(0.55 * scale, 0.1 * scale, 8, 16),
+        new THREE.MeshBasicMaterial({ color: 0x4cc9f0, transparent: true, opacity: 0.8 })
+      );
+      mesh.position.set(p.x + dirX * 0.8, p.y + 0.85, p.z + dirZ * 0.8);
+      mesh.lookAt(mesh.position.x + dirX, mesh.position.y, mesh.position.z + dirZ);
+      this.entityGroup.add(mesh);
+      this.projectiles.push({
+        owner: p.side,
+        weaponId,
+        x: p.x + dirX * 0.8,
+        y: p.y + 0.85,
+        z: p.z + dirZ * 0.8,
+        vx: dirX * def.speed * CFG_SPEED_SCALE,
+        vz: dirZ * def.speed * CFG_SPEED_SCALE,
+        life: def.range / def.speed,
+        radius: 0.95 * scale,
+        knockback: def.knockback * CFG_SPEED_SCALE * (giant ? 1.5 : 1),
+        mesh,
+      });
+      return;
+    }
+
+    // Plunger / Banana / Big-Head Ray projectile!
+    let mesh;
+    if (weaponId === 'plunger') {
+      mesh = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.11 * scale, 0.18 * scale, 0.55 * scale, 8),
+        new THREE.MeshStandardMaterial({ color: 0xff4d6d, emissive: 0xff4d6d, emissiveIntensity: 0.25 })
+      );
+      mesh.rotation.x = Math.PI / 2;
+    } else if (weaponId === 'banana') {
+      mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(0.18 * scale, 0.2 * scale, 0.5 * scale),
+        new THREE.MeshStandardMaterial({ color: 0xffe047, emissive: 0xffc300, emissiveIntensity: 0.2 })
+      );
+    } else {
+      mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.24 * scale, 10, 10),
+        new THREE.MeshStandardMaterial({ color: 0xf72585, emissive: 0xe040fb, emissiveIntensity: 0.95 })
+      );
+    }
+
+    if (weaponId === 'bighead') this.sfx?.squeak?.();
+    else this.sfx?.pop?.();
+
+    const startY = p.y + 0.88;
+    mesh.position.set(p.x + dirX * 0.65, startY, p.z + dirZ * 0.65);
+    this.entityGroup.add(mesh);
+    this.projectiles.push({
+      owner: p.side,
+      weaponId,
+      x: mesh.position.x,
+      y: startY,
+      z: mesh.position.z,
+      vx: dirX * def.speed * CFG_SPEED_SCALE,
+      vz: dirZ * def.speed * CFG_SPEED_SCALE,
+      life: def.range / Math.max(1, def.speed),
+      radius: (weaponId === 'bighead' ? 0.34 : 0.26) * scale,
+      knockback: def.knockback * CFG_SPEED_SCALE * (giant ? 1.55 : 1),
+      mesh,
+    });
   }
 
   _updateProjectiles(dt) {
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const pr = this.projectiles[i];
-      pr.x += pr.vx * dt;
-      pr.y += pr.vy * dt;
       pr.life -= dt;
-      if (pr.spin) pr.angle += pr.spin * dt;
+      pr.x += pr.vx * dt;
+      pr.z += pr.vz * dt;
+      pr.mesh.position.set(pr.x, pr.y, pr.z);
+      if (pr.weaponId === 'banana') pr.mesh.rotation.y += dt * 11;
+      if (pr.weaponId === 'tornado') pr.mesh.scale.addScalar(dt * 2.2);
 
-      let remove = false;
+      let remove = pr.life <= 0;
 
-      // Check block collision
-      const { col, row } = worldToGrid(pr.x, pr.y);
-      const b = this.blocks.get(tileKey(col, row));
-      if (b && BLOCKS[b.type]?.solid) {
-        if (b.type === 'mattress') {
-          // Ricochet off bouncy mattress!
-          const pos = this._tileCenter(col, row);
-          const dx = pr.x - pos.x;
-          const dy = pr.y - pos.y;
-          if (Math.abs(dx) > Math.abs(dy)) {
-            pr.vx = -pr.vx * 1.05;
-            pr.x += Math.sign(dx || 1) * 10;
-          } else {
-            pr.vy = -pr.vy * 1.05;
-            pr.y += Math.sign(dy || 1) * 10;
-          }
-          pr.angle = Math.atan2(pr.vy, pr.vx);
+      // Hit solid voxel blocks
+      const hitBlk = this._findSolidBlockAt(pr.x, pr.y - 0.5, pr.z);
+      if (!remove && hitBlk && pr.weaponId !== 'tornado') {
+        if (hitBlk.type === 'mattress') {
+          pr.vx = -pr.vx;
+          pr.vz = -pr.vz;
           pr.owner = 1 - pr.owner;
-          pr.life = Math.max(pr.life, 0.35);
-          b.wobbleTimer = 0.35;
           this.sfx?.boing?.();
-          this._spawnFloatingText(pr.x, pr.y - 12, 'BOING!', '#f472b6', 0.85);
-          this._spawnBurst(pr.x, pr.y, '#f9a8d4', 5, 'circle');
-          continue;
+          this._spawnPopText(pr.x, pr.y + 0.6, pr.z, 'BOING!', '#ff74b7');
         } else {
-          if (pr.authoritative && pr.dmg > 0) {
-            this._damageBlock(b, pr.dmg, true);
-          } else {
-            this._spawnBurst(pr.x, pr.y, '#e2e8f0', 4, 'circle');
-          }
-          if (pr.weapon === 'banana') {
-            this._spawnPeel(pr.owner, pr.x, pr.y);
-          }
+          this._damageBlock(hitBlk, 1, pr.owner === this.localSide);
+          if (pr.weaponId === 'banana') this._spawnPeel(pr.x, pr.z);
           remove = true;
         }
       }
 
-      // Check player collision
-      if (!remove) {
-        for (const p of this.players) {
-          if (p.side === pr.owner || p.falling || p.respawnTimer > 0 || p.invulnTimer > 0) continue;
-          const hitR = (p.bigHeadTimer > 0 ? PLAYER_RADIUS * 1.45 : PLAYER_RADIUS) + pr.radius;
-          if (dist(pr.x, pr.y, p.x, p.y) <= hitR) {
-            if (pr.authoritative) {
-              const spd = Math.max(1, Math.hypot(pr.vx, pr.vy));
-              const nx = pr.vx / spd;
-              const ny = pr.vy / spd;
-              const effect = pr.weapon === 'bighead' ? 'bighead' : pr.weapon === 'banana' ? 'slip' : null;
-              this._applyKnockback(p, nx * pr.knockback, ny * pr.knockback, pr.owner, effect, true);
-            }
-            if (pr.weapon === 'banana') {
-              this._spawnPeel(pr.owner, pr.x, pr.y);
-            } else if (pr.weapon === 'bighead') {
-              this._spawnBurst(p.x, p.y, '#e879f9', 12, 'star');
-            } else {
-              this._spawnBurst(pr.x, pr.y, '#ef4444', 7, 'circle');
-            }
-            remove = true;
-            break;
+      // Hit rival player!
+      const opp = this.players[1 - pr.owner];
+      if (!remove && opp && !opp.falling && opp.respawnTimer <= 0 && opp.invulnTimer <= 0) {
+        const hitRadius = opp.bigHeadTimer > 0 ? pr.radius + 0.72 : pr.radius + 0.42;
+        if (dist2(pr.x, pr.z, opp.x, opp.z) < hitRadius && Math.abs(pr.y - (opp.y + 0.8)) < 1.35) {
+          const sp = Math.max(0.01, Math.hypot(pr.vx, pr.vz));
+          this._applyHit(opp, pr.vx / sp, pr.vz / sp, pr.knockback, pr.weaponId, 0);
+          if (pr.weaponId === 'banana') this._spawnPeel(opp.x, opp.z);
+          if (pr.weaponId === 'bighead') {
+            this._spawnPopText(opp.x, opp.y + 2.1, opp.z, 'BIG HEAD!', '#e040fb');
+          } else if (pr.weaponId === 'tornado') {
+            this._spawnPopText(opp.x, opp.y + 1.8, opp.z, 'YEET!', '#4cc9f0');
           }
+          if (pr.weaponId !== 'tornado') remove = true;
         }
-      }
-
-      // Banana spawns a peel at end of range!
-      if (!remove && pr.life <= 0) {
-        if (pr.weapon === 'banana') {
-          this._spawnPeel(pr.owner, pr.x, pr.y);
-        }
-        remove = true;
-      }
-
-      // Out of world bounds
-      if (pr.x < -80 || pr.x > WORLD_WIDTH + 80 || pr.y < -80 || pr.y > WORLD_HEIGHT + 80) {
-        remove = true;
       }
 
       if (remove) {
+        if (pr.weaponId === 'banana' && pr.life <= 0) this._spawnPeel(pr.x, pr.z);
+        this.entityGroup.remove(pr.mesh);
         this.projectiles.splice(i, 1);
       }
     }
   }
 
-  _spawnPeel(owner, x, y) {
-    const dur = WEAPONS.banana?.peelDuration ?? 10;
-    this.peels.push({
-      id: this._nextEntityId++,
-      owner,
-      x: clamp(x, 20, WORLD_WIDTH - 20),
-      y: clamp(y, 20, WORLD_HEIGHT - 20),
-      life: dur,
-      maxLife: dur,
-      grace: 0.4,
-      spawnPop: 0.1,
-    });
+  _applyHit(target, dirX, dirZ, knockback, weaponId, _dmg) {
+    const lowGrav = this.activeMutator?.id === 'low_gravity';
+    const mult = lowGrav ? 2.0 : 1.0;
+    target.vx += dirX * knockback * mult;
+    target.vz += dirZ * knockback * mult;
+    target.vy = Math.max(target.vy, (weaponId === 'tornado' ? 5.2 : 3.2) * (lowGrav ? 1.4 : 1));
+    target.grounded = false;
+    target.squash = 0.72;
+    this._addShake(0.14, 0.22);
+    this._spawnBurst(target.x, target.y + 0.9, target.z, 0xffffff, 7, 3.8);
+
+    if (weaponId === 'bighead') {
+      target.bigHeadTimer = WEAPONS.bighead.inflateDuration;
+      this.sfx?.squeak?.();
+    } else {
+      this.sfx?.bonk?.();
+    }
+
+    // Hard hit drops stolen chicken!
+    if (target.carryingChicken >= 0 && (weaponId === 'mallet' || weaponId === 'tornado')) {
+      this._dropChicken(target.carryingChicken, target.x, target.z);
+      target.carryingChicken = -1;
+    }
+
+    if (this.mode === 'multi' && target.side !== this.localSide) {
+      this.onNetSend(MSG.HIT, { targetSide: target.side, dirX, dirZ, knockback, weaponId });
+    }
+  }
+
+  _spawnPeel(x, z) {
+    const peel = new THREE.Mesh(
+      new THREE.ConeGeometry(0.28, 0.16, 6),
+      new THREE.MeshStandardMaterial({ color: 0xffe047 })
+    );
+    peel.position.set(x, 0.08, z);
+    this.entityGroup.add(peel);
+    this.peels.push({ x, z, life: 10, mesh: peel });
   }
 
   _updatePeels(dt) {
     for (let i = this.peels.length - 1; i >= 0; i--) {
-      const peel = this.peels[i];
-      peel.life -= dt;
-      peel.grace = Math.max(0, peel.grace - dt);
-      peel.spawnPop = Math.min(1, peel.spawnPop + dt * 6);
-      if (peel.life <= 0) {
+      const pe = this.peels[i];
+      pe.life -= dt;
+      if (pe.life <= 0) {
+        this.entityGroup.remove(pe.mesh);
         this.peels.splice(i, 1);
         continue;
       }
       for (const p of this.players) {
         if (p.falling || p.respawnTimer > 0 || p.slipTimer > 0) continue;
-        if (p.side === peel.owner && peel.grace > 0) continue;
-        if (this.mode === 'multi' && p.side !== this.localSide) continue;
-        if (dist(p.x, p.y, peel.x, peel.y) < PLAYER_RADIUS + 11) {
-          let sx = p.vx;
-          let sy = p.vy;
-          const m = Math.hypot(sx, sy);
-          if (m < 40) {
-            sx = Math.cos(p.aimAngle) * 320;
-            sy = Math.sin(p.aimAngle) * 320;
-          } else {
-            sx = (sx / m) * Math.max(330, m * 1.45);
-            sy = (sy / m) * Math.max(330, m * 1.45);
-          }
+        if (p.y < 0.35 && dist2(p.x, p.z, pe.x, pe.z) < 0.55) {
           p.slipTimer = 1.1;
-          p.slipVx = sx;
-          p.slipVy = sy;
-          p.squashX = 1.3;
-          p.squashY = 0.7;
+          p.vx *= 1.5;
+          p.vz *= 1.5;
           this.sfx?.bananaSlip?.();
-          this._spawnFloatingText(p.x, p.y - 24, 'SLIP!', '#fde047', 1.2);
-          this._spawnBurst(peel.x, peel.y, '#fde047', 8, 'star');
+          this._spawnPopText(p.x, p.y + 1.5, p.z, 'SLIP!', '#ffe047');
+          this.entityGroup.remove(pe.mesh);
           this.peels.splice(i, 1);
           break;
         }
@@ -2371,499 +2385,363 @@ export class GameEngine {
     }
   }
 
-  _updateWindCones(dt) {
-    for (let i = this.windCones.length - 1; i >= 0; i--) {
-      const wc = this.windCones[i];
-      wc.life -= dt;
-      const ownerPlayer = this.players[wc.owner];
-      if (ownerPlayer) {
-        wc.x = ownerPlayer.x + Math.cos(wc.angle) * 14;
-        wc.y = ownerPlayer.y + Math.sin(wc.angle) * 14;
-      }
-      if (wc.authoritative) {
-        for (const p of this.players) {
-          if (p.side === wc.owner || p.falling || p.respawnTimer > 0 || p.invulnTimer > 0) continue;
-          const dx = p.x - wc.x;
-          const dy = p.y - wc.y;
-          const d = Math.hypot(dx, dy);
-          if (d < wc.range && d > 1) {
-            const diff = Math.abs(normalizeAngle(Math.atan2(dy, dx) - wc.angle));
-            if (diff <= wc.coneAngle * 0.52) {
-              const force = (1 - d / wc.range * 0.35) * wc.knockback * dt * 4.5;
-              this._applyKnockback(p, (dx / d) * force, (dy / d) * force, wc.owner, 'tornado', true);
-            }
-          }
-        }
-      }
-      if (wc.life <= 0) {
-        this.windCones.splice(i, 1);
-      }
-    }
-  }
-
-  _updateMalletSwings(dt) {
-    for (let i = this.malletSwings.length - 1; i >= 0; i--) {
-      this.malletSwings[i].life -= dt;
-      if (this.malletSwings[i].life <= 0) {
-        this.malletSwings.splice(i, 1);
-      }
-    }
-  }
-
   // ---------------------------------------------------------------------------
-  // Golden Rubber Chicken Heist
+  // Smart 3D Silly Bot AI (Build Stacked Forts + Brawl!)
   // ---------------------------------------------------------------------------
-
-  _updateChickens(dt) {
-    for (const ch of this.chickens) {
-      ch.bobPhase += dt * 5.2;
-      ch.squeakPulse = Math.max(0, ch.squeakPulse - dt * 3);
-
-      if (ch.state === 'carried') {
-        const carrier = this.players[ch.carrier];
-        if (!carrier || carrier.falling || carrier.respawnTimer > 0) {
-          this._releaseChickenToGround(ch, ch.x, ch.y);
-          continue;
-        }
-        ch.x = carrier.x;
-        ch.y = carrier.y - 26;
-
-        // Check if carrier reached their OWN home pedestal = INSTANT WIN!
-        const homePed = getPedestalTile(carrier.side);
-        const homePos = this._tileCenter(homePed.col, homePed.row);
-        if (
-          (this.mode === 'solo' || carrier.side === this.localSide) &&
-          dist(carrier.x, carrier.y, homePos.x, homePos.y) < 34
-        ) {
-          if (this.mode === 'multi') {
-            this.onNetSend(MSG.CHICKEN_EVENT, {
-              event: 'score',
-              chickenSide: ch.side,
-              actorSide: carrier.side,
-            });
-          }
-          this._finishMatch(carrier.side, 'CHICKEN HEIST!', true);
-          return;
-        }
-      } else if (ch.state === 'dropped') {
-        ch.dropTimer -= dt;
-        if (ch.dropTimer <= 0) {
-          this._returnChickenToPedestal(ch);
-          this._spawnFloatingText(ch.x, ch.y - 24, 'RETURNED!', '#4ade80', 1.05);
-          continue;
-        }
-        for (const p of this.players) {
-          if (p.falling || p.respawnTimer > 0) continue;
-          if (this.mode === 'multi' && p.side !== this.localSide) continue;
-          if (dist(p.x, p.y, ch.x, ch.y) < PLAYER_RADIUS + 20) {
-            if (p.side === ch.side) {
-              // Own team returns it instantly!
-              this._returnChickenToPedestal(ch);
-              this.sfx?.squeak?.();
-              this._spawnFloatingText(ch.x, ch.y - 24, 'SAVED!', '#4ade80', 1.15);
-              if (this.mode === 'multi') {
-                this.onNetSend(MSG.CHICKEN_EVENT, {
-                  event: 'return',
-                  chickenSide: ch.side,
-                  actorSide: p.side,
-                });
-              }
-            } else {
-              // Enemy scoops it back up!
-              ch.state = 'carried';
-              ch.carrier = p.side;
-              p.carryingChicken = ch.side;
-              this.sfx?.squeak?.();
-              this._spawnFloatingText(p.x, p.y - 28, 'YOINK!', '#fde047', 1.2);
-              if (this.mode === 'multi') {
-                this.onNetSend(MSG.CHICKEN_EVENT, {
-                  event: 'pickup',
-                  chickenSide: ch.side,
-                  actorSide: p.side,
-                });
-              }
-            }
-            break;
-          }
-        }
-      } else {
-        // On pedestal: enemy can steal it!
-        const enemy = this.players[1 - ch.side];
-        if (
-          enemy &&
-          !enemy.falling &&
-          enemy.respawnTimer <= 0 &&
-          (this.mode === 'solo' || enemy.side === this.localSide) &&
-          dist(enemy.x, enemy.y, ch.x, ch.y) < PLAYER_RADIUS + 24
-        ) {
-          ch.state = 'carried';
-          ch.carrier = enemy.side;
-          enemy.carryingChicken = ch.side;
-          ch.squeakPulse = 1;
-          this.sfx?.squeak?.();
-          this._addShake(0.18, 4);
-          this._spawnFloatingText(enemy.x, enemy.y - 30, 'HEIST!', '#fde047', 1.3);
-          this._spawnBurst(ch.x, ch.y, '#fde047', 12, 'star');
-          if (this.mode === 'multi') {
-            this.onNetSend(MSG.CHICKEN_EVENT, {
-              event: 'pickup',
-              chickenSide: ch.side,
-              actorSide: enemy.side,
-            });
-          }
-        }
-      }
-    }
-  }
-
-  _dropCarriedChicken(p, broadcast) {
-    if (p.carryingChicken < 0) return;
-    const ch = this.chickens[p.carryingChicken];
-    p.carryingChicken = -1;
-    if (!ch) return;
-    const dx = p.x;
-    const dy = p.y;
-    const { col, row } = worldToGrid(dx, dy);
-    if (!isTileWalkableBase(col, row, this.phase, this.shrinkLevel)) {
-      this._returnChickenToPedestal(ch);
-      this._spawnFloatingText(ch.x, ch.y - 24, 'RETURNED!', '#4ade80', 1.0);
-      if (broadcast && this.mode === 'multi') {
-        this.onNetSend(MSG.CHICKEN_EVENT, {
-          event: 'return',
-          chickenSide: ch.side,
-          actorSide: p.side,
-        });
-      }
-      return;
-    }
-    this._releaseChickenToGround(ch, dx, dy);
-    if (broadcast && this.mode === 'multi') {
-      this.onNetSend(MSG.CHICKEN_EVENT, {
-        event: 'drop',
-        chickenSide: ch.side,
-        actorSide: p.side,
-        x: dx,
-        y: dy,
-      });
-    }
-  }
-
-  _releaseChickenToGround(ch, x, y) {
-    if (ch.carrier >= 0 && this.players[ch.carrier]) {
-      this.players[ch.carrier].carryingChicken = -1;
-    }
-    ch.state = 'dropped';
-    ch.carrier = -1;
-    ch.x = x;
-    ch.y = y;
-    ch.dropTimer = 6.0;
-    this.sfx?.squeak?.();
-    this._spawnFloatingText(x, y - 20, 'DROPPED!', '#fde047', 1.05);
-  }
-
-  _returnChickenToPedestal(ch) {
-    if (ch.carrier >= 0 && this.players[ch.carrier]) {
-      this.players[ch.carrier].carryingChicken = -1;
-    }
-    const ped = getPedestalTile(ch.side);
-    const homePos = this._tileCenter(ped.col, ped.row);
-    ch.state = 'pedestal';
-    ch.carrier = -1;
-    ch.x = homePos.x;
-    ch.y = homePos.y;
-    ch.homeX = homePos.x;
-    ch.homeY = homePos.y;
-    ch.dropTimer = 0;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Win / Game Over
-  // ---------------------------------------------------------------------------
-
-  _resolveTimeUpWinner() {
-    const p0 = this.players[0];
-    const p1 = this.players[1];
-    let winner = 0;
-    let reason = 'TIME UP — KO LEAD!';
-    if (p0.kos > p1.kos) {
-      winner = 0;
-    } else if (p1.kos > p0.kos) {
-      winner = 1;
-    } else if (p0.carryingChicken >= 0 && p1.carryingChicken < 0) {
-      winner = 0;
-      reason = 'TIME UP — CHICKEN HOLDER!';
-    } else if (p1.carryingChicken >= 0 && p0.carryingChicken < 0) {
-      winner = 1;
-      reason = 'TIME UP — CHICKEN HOLDER!';
-    } else {
-      // Compare closest chicken theft distance!
-      const ped0 = this._tileCenter(getPedestalTile(0).col, getPedestalTile(0).row);
-      const ped1 = this._tileCenter(getPedestalTile(1).col, getPedestalTile(1).row);
-      const d0 = dist(p0.x, p0.y, ped1.x, ped1.y);
-      const d1 = dist(p1.x, p1.y, ped0.x, ped0.y);
-      winner = d0 <= d1 ? 0 : 1;
-      reason = 'TIME UP — CLOSEST TO HEIST!';
-    }
-    this._finishMatch(winner, reason, true);
-  }
-
-  _finishMatch(winnerSide, reason, broadcast) {
-    if (this._gameOverEmitted) return;
-    this._gameOverEmitted = true;
-    this.winnerSide = winnerSide;
-    this.gameOverReason = reason;
-    this.phase = MATCH_PHASES.GAME_OVER;
-    this.fogProgress = 0;
-
-    const didWin = winnerSide === this.localSide;
-    if (didWin) {
-      this._spawnBurst(WORLD_WIDTH * 0.5, WORLD_HEIGHT * 0.35, '#fde047', 28, 'confetti');
-      this._spawnBurst(WORLD_WIDTH * 0.5, WORLD_HEIGHT * 0.35, '#38bdf8', 22, 'confetti');
-    }
-
-    if (broadcast && this.mode === 'multi' && this.isHost) {
-      this.onNetSend(MSG.GAME_OVER, { winnerSide, reason });
-    }
-
-    const me = this.players[this.localSide];
-    const opp = this.players[1 - this.localSide];
-    this.onPhaseChange(MATCH_PHASES.GAME_OVER);
-    this.onGameOver({
-      winnerSide,
-      won: didWin,
-      reason,
-      myKos: me ? me.kos : 0,
-      oppKos: opp ? opp.kos : 0,
-      localSide: this.localSide,
-      mode: this.mode,
-    });
-    this._emitHud(true);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Silly Bot AI (Build & Brawl)
-  // ---------------------------------------------------------------------------
-
-  _planBotFort(side) {
-    const ped = getPedestalTile(side);
-    const dir = side === 0 ? 1 : -1; // toward bridge
-    const bridgeCol = side === 0 ? ISLAND_COLS - 1 : ISLAND_COLS + BRIDGE_COLS;
-    const plan = [
-      // Fridge shields facing bridge
-      { col: ped.col + dir * 2, row: ped.row, type: 'fridge' },
-      { col: ped.col + dir * 2, row: ped.row - 1, type: 'fridge' },
-      { col: ped.col + dir * 2, row: ped.row + 1, type: 'cardboard' },
-      // Bouncy mattress flanks
-      { col: ped.col + dir * 1, row: ped.row - 2, type: 'mattress' },
-      { col: ped.col + dir * 1, row: ped.row + 2, type: 'mattress' },
-      // Sneaky trapdoor right off the bridge!
-      { col: bridgeCol, row: BRIDGE_ROW_START + 1, type: 'trapdoor' },
-      { col: bridgeCol - dir, row: BRIDGE_ROW_START, type: 'trapdoor' },
-      // Gooey slime moat
-      { col: ped.col + dir * 3, row: ped.row, type: 'slime' },
-      { col: ped.col + dir * 3, row: ped.row + 1, type: 'slime' },
-      // Spring pad flank for goofy yeets!
-      { col: bridgeCol, row: BRIDGE_ROW_END, type: 'spring' },
-      // Cheap cardboard back walls
-      { col: ped.col, row: ped.row - 2, type: 'cardboard' },
-      { col: ped.col, row: ped.row + 2, type: 'cardboard' },
-      { col: ped.col - dir, row: ped.row, type: 'cardboard' },
-    ];
-    this.botState.plan = plan.filter((s) => isTileOnIsland(s.col, s.row, side) && !(s.col === ped.col && s.row === ped.row));
-    this.botState.buildPause = 0.4;
-  }
 
   _updateBotBuild(bot, dt) {
-    this._updatePlayerTimers(bot, dt);
-    this.botState.buildPause = Math.max(0, this.botState.buildPause - dt);
-
-    // Find next unbuilt slot in plan
-    const nextSlot = this.botState.plan.find((s) => !this.blocks.has(tileKey(s.col, s.row)));
-    let moveX = 0;
-    let moveY = 0;
-
-    if (nextSlot && bot.scrap >= (BLOCKS[nextSlot.type]?.cost ?? 1) && this.botState.buildPause <= 0) {
-      const targetPos = this._tileCenter(nextSlot.col, nextSlot.row);
-      const d = dist(bot.x, bot.y, targetPos.x, targetPos.y);
-      if (d < 74 && d > 28) {
-        this._tryPlaceBlock(bot.side, nextSlot.col, nextSlot.row, nextSlot.type, false);
-        this.botState.buildPause = 0.75 + Math.random() * 0.6;
-      } else if (d <= 28) {
-        moveX = (bot.x - targetPos.x) / Math.max(d, 1);
-        moveY = (bot.y - targetPos.y) / Math.max(d, 1);
-      } else {
-        moveX = (targetPos.x - bot.x) / d;
-        moveY = (targetPos.y - bot.y) / d;
-      }
-    } else {
-      // Chase nearest scrap cube on bot's island
-      let best = null;
-      let bestD = Infinity;
-      for (const s of this.scrapItems) {
-        if (s.side !== bot.side) continue;
-        const d = dist(bot.x, bot.y, s.x, s.y);
-        if (d < bestD) {
-          bestD = d;
-          best = s;
+    bot.aiTimer -= dt;
+    if (bot.aiTimer <= 0) {
+      bot.aiTimer = 0.55 + Math.random() * 0.45;
+      const ped = getPedestalTile(1);
+      // Try building a quirky 3D fort ring around its chicken pedestal!
+      const spots = [
+        [ped.col - 2, ped.row - 1, 0],
+        [ped.col - 2, ped.row, 0],
+        [ped.col - 2, ped.row + 1, 0],
+        [ped.col - 2, ped.row, 1], // Stack 2 high!
+        [ped.col - 1, ped.row - 2, 0],
+        [ped.col - 1, ped.row + 2, 0],
+        [ped.col - 3, ped.row, 0],
+        [ped.col - 4, ped.row - 1, 0],
+      ];
+      const types = ['fridge', 'cardboard', 'mattress', 'slime', 'trapdoor', 'spring'];
+      for (const [c, r, lv] of spots) {
+        if (this.blocks.has(bKey(c, r, lv))) continue;
+        const pick = lv > 0 ? 'cardboard' : types[Math.floor(Math.random() * types.length)];
+        if (this._canPlaceBlockAt(1, c, r, lv, pick)) {
+          bot.scrap -= BLOCKS[pick].cost;
+          this._placeBlock(c, r, lv, pick, 1);
+          bot.aiGoalX = c + 1.2;
+          bot.aiGoalZ = r + 0.5;
+          break;
         }
       }
-      if (best && bestD > 4) {
-        moveX = (best.x - bot.x) / bestD;
-        moveY = (best.y - bot.y) / bestD;
-      }
     }
-
-    this._applyPlayerMovement(bot, moveX, moveY, dt, true);
-    this._updateAim(bot, moveX, moveY);
+    const dx = bot.aiGoalX - bot.x;
+    const dz = bot.aiGoalZ - bot.z;
+    const d = Math.hypot(dx, dz);
+    this._applyPlayerPhysics(bot, d > 0.3 ? dx / d : 0, d > 0.3 ? dz / d : 0, dt, false);
   }
 
   _updateBotBrawl(bot, dt) {
     const enemy = this.players[0];
-    const myCh = this.chickens[bot.side];
+    const myPed = getPedestalTile(1);
+    const enemyPed = getPedestalTile(0);
+    const myCh = this.chickens[1];
     const enemyCh = this.chickens[0];
-    const myPedPos = this._tileCenter(getPedestalTile(bot.side).col, getPedestalTile(bot.side).row);
-    const enemyPedPos = this._tileCenter(getPedestalTile(0).col, getPedestalTile(0).row);
 
     let goalX = enemy.x;
-    let goalY = enemy.y;
+    let goalZ = enemy.z;
     let shouldShoot = false;
 
     if (bot.carryingChicken >= 0) {
-      // Sprint home with stolen chicken!
-      goalX = myPedPos.x;
-      goalY = myPedPos.y;
-      shouldShoot = dist(bot.x, bot.y, enemy.x, enemy.y) < 150;
+      goalX = myPed.col + 0.5;
+      goalZ = myPed.row + 0.5;
+      shouldShoot = dist2(bot.x, bot.z, enemy.x, enemy.z) < 4.5;
     } else if (myCh && myCh.state === 'carried') {
-      // Defend! Chase thief!
       goalX = enemy.x;
-      goalY = enemy.y;
+      goalZ = enemy.z;
       shouldShoot = true;
-    } else if (myCh && myCh.state === 'dropped') {
-      goalX = myCh.x;
-      goalY = myCh.y;
-      shouldShoot = dist(bot.x, bot.y, enemy.x, enemy.y) < 160;
-    } else {
-      // Grab nearby mystery crate if using plunger
-      let nearCrate = null;
-      let nearCD = 230;
-      if (bot.weapon === 'plunger') {
-        for (const c of this.crates) {
-          if (!c.landed) continue;
-          const d = dist(bot.x, bot.y, c.x, c.y);
-          if (d < nearCD) {
-            nearCD = d;
-            nearCrate = c;
-          }
-        }
-      }
-      if (nearCrate) {
-        goalX = nearCrate.x;
-        goalY = nearCrate.y;
-      } else if (enemyCh && enemyCh.state !== 'carried') {
-        goalX = enemyCh.state === 'dropped' ? enemyCh.x : enemyPedPos.x;
-        goalY = enemyCh.state === 'dropped' ? enemyCh.y : enemyPedPos.y;
-      }
-      shouldShoot = dist(bot.x, bot.y, enemy.x, enemy.y) < (bot.weapon === 'mallet' ? 90 : bot.weapon === 'tornado' ? 190 : 300);
+    } else if (enemyCh && enemyCh.state !== 'carried') {
+      goalX = enemyCh.state === 'dropped' ? enemyCh.x : enemyPed.col + 0.5;
+      goalZ = enemyCh.state === 'dropped' ? enemyCh.z : enemyPed.row + 0.5;
+      shouldShoot = dist2(bot.x, bot.z, enemy.x, enemy.z) < 7.5;
     }
 
-    // Bridge funneling when crossing islands
-    const myCol = Math.floor(bot.x / TILE_SIZE);
-    const goalCol = Math.floor(goalX / TILE_SIZE);
-    const bridgeMidY = (BRIDGE_ROW_START + BRIDGE_ROW_END + 1) * 0.5 * TILE_SIZE;
-    const onLeft = myCol < ISLAND_COLS;
-    const onRight = myCol >= ISLAND_COLS + BRIDGE_COLS;
-    const goalOnLeft = goalCol < ISLAND_COLS;
-    const goalOnRight = goalCol >= ISLAND_COLS + BRIDGE_COLS;
-
+    // Bridge funneling
+    const onLeft = bot.x < ISLAND_COLS;
+    const onRight = bot.x >= ISLAND_COLS + BRIDGE_COLS;
+    const goalOnLeft = goalX < ISLAND_COLS;
+    const goalOnRight = goalX >= ISLAND_COLS + BRIDGE_COLS;
     let navX = goalX;
-    let navY = goalY;
+    let navZ = goalZ;
     if ((onRight && goalOnLeft) || (onLeft && goalOnRight)) {
-      if (Math.abs(bot.y - bridgeMidY) > TILE_SIZE * 0.85) {
-        navX = onRight ? (ISLAND_COLS + BRIDGE_COLS + 0.5) * TILE_SIZE : (ISLAND_COLS - 0.5) * TILE_SIZE;
-        navY = bridgeMidY;
+      if (Math.abs(bot.z - BRIDGE_CENTER_Z) > 0.9) {
+        navX = onRight ? ISLAND_COLS + BRIDGE_COLS + 0.5 : ISLAND_COLS - 0.5;
+        navZ = BRIDGE_CENTER_Z;
       } else {
-        navX = (ISLAND_COLS + BRIDGE_COLS * 0.5) * TILE_SIZE;
-        navY = bridgeMidY;
+        navX = BRIDGE_CENTER_X;
+        navZ = BRIDGE_CENTER_Z;
       }
     }
 
-    let dx = navX - bot.x;
-    let dy = navY - bot.y;
-    const d = Math.hypot(dx, dy);
-    let moveX = d > 10 ? dx / d : 0;
-    let moveY = d > 10 ? dy / d : 0;
+    const dx = navX - bot.x;
+    const dz = navZ - bot.z;
+    const d = Math.hypot(dx, dz);
+    let moveX = d > 0.3 ? dx / d : 0;
+    let moveZ = d > 0.3 ? dz / d : 0;
 
-    // Steer around solid fort blocks instead of wedging into them
-    if (moveX !== 0 || moveY !== 0) {
-      const aheadG = worldToGrid(bot.x + moveX * 30, bot.y + moveY * 30);
-      const aheadBlock = this.blocks.get(tileKey(aheadG.col, aheadG.row));
-      if (aheadBlock && BLOCKS[aheadBlock.type]?.solid) {
-        const perpAX = -moveY;
-        const perpAY = moveX;
-        const perpBX = moveY;
-        const perpBY = -moveX;
-        const score = (px, py) => {
-          const g = worldToGrid(bot.x + px * 36, bot.y + py * 36);
-          if (!isTileWalkableBase(g.col, g.row, this.phase, this.shrinkLevel)) return -1000;
-          const b = this.blocks.get(tileKey(g.col, g.row));
-          if (b && BLOCKS[b.type]?.solid) return -500;
-          return -dist(bot.x + px * 36, bot.y + py * 36, navX, navY);
-        };
-        if (!bot._steerFlipTimer || bot._steerFlipTimer <= 0) {
-          bot._steerSide = score(perpAX, perpAY) >= score(perpBX, perpBY) ? 1 : -1;
-          bot._steerFlipTimer = 0.7;
+    // Obstacle steering + goofy jump over low blocks!
+    const aheadBlk = this._findSolidBlockAt(bot.x + moveX * 0.72, bot.y, bot.z + moveZ * 0.72);
+    if (aheadBlk) {
+      if (aheadBlk.level === 0 && !this.blocks.has(bKey(aheadBlk.col, aheadBlk.row, 1)) && bot.grounded) {
+        bot.vy = JUMP_VELOCITY;
+        bot.grounded = false;
+      } else {
+        if (bot.aiSteerTimer <= 0) {
+          bot.aiSteerSide = Math.random() > 0.5 ? 1 : -1;
+          bot.aiSteerTimer = 0.75;
         }
-        bot._steerFlipTimer -= dt;
-        const chosenX = bot._steerSide === 1 ? perpAX : perpBX;
-        const chosenY = bot._steerSide === 1 ? perpAY : perpBY;
-        moveX = chosenX;
-        moveY = chosenY;
-      } else {
-        bot._steerFlipTimer = Math.max(0, (bot._steerFlipTimer || 0) - dt);
-      }
-    }
-
-    // Simple void edge avoidance (look ahead 34px)
-    const lookX = bot.x + moveX * 34;
-    const lookY = bot.y + moveY * 34;
-    const lookG = worldToGrid(lookX, lookY);
-    if (!isTileWalkableBase(lookG.col, lookG.row, this.phase, this.shrinkLevel)) {
-      // Steer gently back toward nearest island/bridge center
-      const safeX = (ISLAND_COLS + BRIDGE_COLS * 0.5) * TILE_SIZE;
-      const safeY = bridgeMidY;
-      const sdx = safeX - bot.x;
-      const sdy = safeY - bot.y;
-      const sd = Math.max(1, Math.hypot(sdx, sdy));
-      moveX = sdx / sd;
-      moveY = sdy / sd;
-    }
-
-    // Aim at player with slight silly wobble so it's fun & fair
-    if (shouldShoot && !enemy.falling && enemy.respawnTimer <= 0) {
-      const targetAngle = Math.atan2(enemy.y - bot.y, enemy.x - bot.x);
-      bot.aimAngle = targetAngle + Math.sin(this.elapsed * 3.1) * 0.14;
-      bot.aimX = Math.cos(bot.aimAngle);
-      bot.aimY = Math.sin(bot.aimAngle);
-      if (bot.fireCooldown <= 0 && Math.random() < dt * 3.8) {
-        this._tryFireWeapon(bot, true);
+        bot.aiSteerTimer -= dt;
+        const px = -moveZ * bot.aiSteerSide;
+        const pz = moveX * bot.aiSteerSide;
+        moveX = px;
+        moveZ = pz;
       }
     } else {
-      this._updateAim(bot, moveX, moveY);
+      bot.aiSteerTimer = Math.max(0, bot.aiSteerTimer - dt);
     }
 
-    // Occasional goofy dash!
-    if (bot.dashCooldown <= 0 && d > 150 && Math.random() < dt * 0.35) {
-      bot.dashDirX = moveX;
-      bot.dashDirY = moveY;
-      bot.dashTimer = DASH_DURATION;
-      bot.dashCooldown = DASH_COOLDOWN + 0.8;
+    // Void edge safety
+    const lookC = Math.floor(bot.x + moveX * 0.85);
+    const lookR = Math.floor(bot.z + moveZ * 0.85);
+    if (!isTileWalkableBase(lookC, lookR, this.phase, this.shrinkLevel)) {
+      const sdx = BRIDGE_CENTER_X - bot.x;
+      const sdz = BRIDGE_CENTER_Z - bot.z;
+      const sd = Math.max(0.01, Math.hypot(sdx, sdz));
+      moveX = sdx / sd;
+      moveZ = sdz / sd;
     }
 
-    this._applyPlayerMovement(bot, moveX, moveY, dt, false);
+    if (shouldShoot && !enemy.falling && enemy.respawnTimer <= 0) {
+      bot.yaw = Math.atan2(enemy.x - bot.x, enemy.z - bot.z) + Math.sin(this.elapsed * 3) * 0.14;
+      if (bot.fireCooldown <= 0 && Math.random() < dt * 2.5) {
+        this._tryFireWeapon(bot, false);
+      }
+    } else if (Math.hypot(moveX, moveZ) > 0.1) {
+      bot.yaw = Math.atan2(moveX, moveZ);
+    }
+
+    this._applyPlayerPhysics(bot, moveX, moveZ, dt, false);
   }
 
   // ---------------------------------------------------------------------------
-  // FX, Network Sync & HUD Emission
+  // Match Finish, FX & Visual Sync
+  // ---------------------------------------------------------------------------
+
+  _finishMatch(winnerSide, reason) {
+    if (this._lastWinnerSent) return;
+    this._lastWinnerSent = true;
+    this.phase = MATCH_PHASES.GAME_OVER;
+    this._setCrosshairVisible(false);
+    this.ghostMesh.visible = false;
+
+    const result = {
+      winner: winnerSide === this.localSide ? 'me' : 'opp',
+      winnerSide,
+      reason,
+      myKos: this.players[this.localSide].kos,
+      oppKos: this.players[1 - this.localSide].kos,
+      mode: this.mode,
+      elapsed: this.matchElapsed,
+      blockCount: this.blocks.size,
+      scrap: this.players[this.localSide].scrap,
+    };
+
+    if (this.mode === 'multi' && this.isHost) {
+      this.onNetSend(MSG.GAME_OVER, result);
+    }
+    this.onPhaseChange(this.phase);
+    this.onGameOver(result);
+    this._emitHud();
+  }
+
+  _addShake(dur, power) {
+    this.shakeTime = Math.max(this.shakeTime, dur);
+    this.shakePower = Math.max(this.shakePower, power);
+  }
+
+  _spawnBurst(x, y, z, color, count = 8, speed = 3.5) {
+    const mat = new THREE.MeshBasicMaterial({ color });
+    for (let i = 0; i < count; i++) {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.14, 0.14), mat);
+      m.position.set(x, y, z);
+      this.entityGroup.add(m);
+      this.particles.push({
+        mesh: m,
+        vx: (Math.random() - 0.5) * speed * 2,
+        vy: Math.random() * speed * 1.4 + 1.2,
+        vz: (Math.random() - 0.5) * speed * 2,
+        life: 0.45 + Math.random() * 0.3,
+      });
+    }
+  }
+
+  _updateParticles(dt) {
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const pt = this.particles[i];
+      pt.life -= dt;
+      pt.vy -= GRAVITY * 0.55 * dt;
+      pt.mesh.position.x += pt.vx * dt;
+      pt.mesh.position.y += pt.vy * dt;
+      pt.mesh.position.z += pt.vz * dt;
+      pt.mesh.rotation.x += dt * 7;
+      pt.mesh.rotation.y += dt * 6;
+      pt.mesh.scale.setScalar(Math.max(0.01, pt.life * 2));
+      if (pt.life <= 0) {
+        this.entityGroup.remove(pt.mesh);
+        this.particles.splice(i, 1);
+      }
+    }
+  }
+
+  _spawnPopText(x, y, z, text, color = '#ffe047') {
+    const el = document.createElement('div');
+    el.className = 'jf-pop-text';
+    el.textContent = text;
+    el.style.color = color;
+    this.popLayer.appendChild(el);
+    this.popTexts.push({ el, pos: new THREE.Vector3(x, y, z), life: 0.78, maxLife: 0.78 });
+  }
+
+  _updatePopTexts(dt) {
+    const w = this.canvas.clientWidth || window.innerWidth || 844;
+    const h = this.canvas.clientHeight || window.innerHeight || 390;
+    for (let i = this.popTexts.length - 1; i >= 0; i--) {
+      const pop = this.popTexts[i];
+      pop.life -= dt;
+      pop.pos.y += dt * 1.35;
+      if (pop.life <= 0) {
+        if (pop.el.parentNode) pop.el.parentNode.removeChild(pop.el);
+        this.popTexts.splice(i, 1);
+        continue;
+      }
+      const proj = pop.pos.clone().project(this.camera);
+      if (proj.z > 1) {
+        pop.el.style.opacity = '0';
+      } else {
+        const sx = (proj.x * 0.5 + 0.5) * w;
+        const sy = (-proj.y * 0.5 + 0.5) * h;
+        pop.el.style.left = `${sx}px`;
+        pop.el.style.top = `${sy}px`;
+        pop.el.style.opacity = String(clamp(pop.life / 0.3, 0, 1));
+      }
+    }
+  }
+
+  _syncPlayerVisuals(dt) {
+    for (let i = 0; i < 2; i++) {
+      const p = this.players[i];
+      const rig = this.playerRigs[i];
+      const visible = p.respawnTimer <= 0 && !(this.phase === MATCH_PHASES.BUILD && i !== this.localSide && this.mode === 'multi');
+      rig.root.visible = visible;
+      rig.shadow.visible = visible && !p.falling;
+      if (!visible) continue;
+
+      rig.root.position.set(p.x, p.y, p.z);
+      rig.root.rotation.y = p.yaw + (p.slipTimer > 0 ? this.elapsed * 16 : 0);
+      rig.root.scale.set(1 / Math.sqrt(p.squash), p.squash, 1 / Math.sqrt(p.squash));
+
+      // Grounded blob shadow tracks floor below
+      const sup = this._getSupportHeight(p.x, p.y, p.z);
+      rig.shadow.position.set(p.x, (sup ?? 0) + 0.03, p.z);
+      const sFade = clamp(1 - Math.max(0, p.y - (sup ?? 0)) * 0.16, 0.3, 1);
+      rig.shadow.scale.setScalar(sFade);
+
+      // Blink when invulnerable
+      if (p.invulnTimer > 0) {
+        rig.root.visible = Math.floor(this.elapsed * 16) % 2 === 0;
+      }
+
+      // Run limb swing + mallet swing!
+      const speed = Math.hypot(p.vx, p.vz);
+      const swing = speed > 0.2 && p.grounded ? Math.sin(p.walkAnim) * 0.72 : 0;
+      rig.legLPivot.rotation.x = swing;
+      rig.legRPivot.rotation.x = -swing;
+      if (this.phase !== MATCH_PHASES.LOBBY) {
+        rig.armLPivot.rotation.x = -swing * 0.7;
+        rig.armRPivot.rotation.x = p.swingTimer > 0 ? -1.4 + p.swingTimer * 4.5 : -0.55;
+      }
+
+      // Big-Head Ray 3x bobblehead inflation!
+      const targetHeadScale = p.bigHeadTimer > 0 ? 2.5 : 1.0;
+      const curS = rig.headPivot.scale.x;
+      const nextS = curS + (targetHeadScale - curS) * Math.min(1, dt * 10);
+      rig.headPivot.scale.setScalar(nextS);
+
+      // Dizzy stars
+      rig.dizzyRing.visible = p.slipTimer > 0;
+      if (p.slipTimer > 0) rig.dizzyRing.rotation.y += dt * 7;
+
+      // Active weapon mesh
+      for (const [wid, m] of Object.entries(rig.weaponModels)) {
+        m.visible = wid === p.weapon;
+      }
+    }
+  }
+
+  _syncChickenVisuals(dt) {
+    for (let i = 0; i < 2; i++) {
+      const ch = this.chickens[i];
+      const mesh = this.chickenMeshes[i];
+      if (!ch || !mesh) continue;
+      if (ch.state === 'carried' && ch.carrier >= 0) {
+        const mount = this.playerRigs[ch.carrier].chickenMount;
+        if (mesh.parent !== mount) mount.add(mesh);
+        mesh.position.set(0, Math.abs(Math.sin(this.elapsed * 9)) * 0.14, 0);
+        mesh.rotation.y += dt * 3;
+        mesh.scale.setScalar(0.88);
+      } else {
+        if (mesh.parent !== this.scene) this.scene.add(mesh);
+        mesh.position.set(ch.x, ch.y + 0.08 + Math.abs(Math.sin(this.elapsed * 4 + i)) * 0.18, ch.z);
+        mesh.rotation.y += dt * 1.6;
+        mesh.scale.setScalar(1.0);
+      }
+    }
+  }
+
+  _updateCamera(dt) {
+    const desiredPos = new THREE.Vector3();
+    const desiredLook = new THREE.Vector3();
+    let targetFov = 58;
+
+    if (this.phase === MATCH_PHASES.LOBBY) {
+      const a = this.elapsed * 0.18;
+      desiredPos.set(WORLD_CENTER_X + Math.sin(a) * 20, 12.5 + Math.sin(a * 1.7) * 2, WORLD_CENTER_Z + Math.cos(a) * 22);
+      desiredLook.set(WORLD_CENTER_X, 0.8, WORLD_CENTER_Z);
+    } else if (this.phase === MATCH_PHASES.REVEAL) {
+      desiredPos.set(WORLD_CENTER_X, 15.5, WORLD_CENTER_Z + 22);
+      desiredLook.set(WORLD_CENTER_X, 0.5, WORLD_CENTER_Z);
+      targetFov = 62;
+    } else {
+      const p = this.players[this.localSide];
+      const dist = this.phase === MATCH_PHASES.BUILD ? 7.8 : 6.4;
+      const height = this.phase === MATCH_PHASES.BUILD ? 5.6 : 4.2;
+      const offX = -Math.sin(this.camYaw) * dist;
+      const offZ = -Math.cos(this.camYaw) * dist;
+      desiredPos.set(p.x + offX, Math.max(2.1, p.y + height * (0.7 + this.camPitch * 0.8)), p.z + offZ);
+      desiredLook.set(p.x + Math.sin(this.camYaw) * 2.5, p.y + 1.0, p.z + Math.cos(this.camYaw) * 2.5);
+      if (this.activeMutator?.id === 'turbo_speed') targetFov = 66;
+    }
+
+    const lerpRate = Math.min(1, dt * 8.5);
+    this.camPos.lerp(desiredPos, lerpRate);
+    this.camLook.lerp(desiredLook, lerpRate);
+
+    let sx = 0;
+    let sy = 0;
+    if (this.shakeTime > 0) {
+      this.shakeTime -= dt;
+      sx = (Math.random() - 0.5) * this.shakePower;
+      sy = (Math.random() - 0.5) * this.shakePower;
+    }
+
+    this.camera.position.set(this.camPos.x + sx, this.camPos.y + sy, this.camPos.z);
+    this.camera.lookAt(this.camLook);
+
+    if (Math.abs(this.camera.fov - targetFov) > 0.1) {
+      this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 6);
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  _renderScene() {
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Networking (100% compatible with src/net.js & PeerJS 1.5.5!)
   // ---------------------------------------------------------------------------
 
   _sendSyncPos() {
@@ -2871,11 +2749,10 @@ export class GameEngine {
     if (!p) return;
     const payload = {
       side: p.side,
-      x: Math.round(p.x * 10) / 10,
-      y: Math.round(p.y * 10) / 10,
-      vx: Math.round(p.vx),
-      vy: Math.round(p.vy),
-      aimAngle: Math.round(p.aimAngle * 100) / 100,
+      x: Math.round(p.x * 100) / 100,
+      y: Math.round(p.y * 100) / 100,
+      z: Math.round(p.z * 100) / 100,
+      yaw: Math.round(p.yaw * 100) / 100,
       weapon: p.weapon,
       ammo: Number.isFinite(p.ammo) ? p.ammo : null,
       kos: p.kos,
@@ -2893,1327 +2770,166 @@ export class GameEngine {
     this.onNetSend(MSG.SYNC_POS, payload);
   }
 
-  _emitHud(force) {
-    if (!this.onHudUpdate) return;
-    const snap = this.getStateSnapshot();
-    if (force || this.phase !== MATCH_PHASES.LOBBY) {
-      this.onHudUpdate(snap);
-    }
-  }
-
-  _addShake(duration, magnitude) {
-    this.shakeTime = Math.max(this.shakeTime, duration);
-    this.shakeMag = Math.max(this.shakeMag, magnitude);
-  }
-
-  _spawnBurst(x, y, color, count, shape = 'circle') {
-    for (let i = 0; i < count; i++) {
-      const a = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.5;
-      const spd = 70 + Math.random() * 170;
-      const life = 0.28 + Math.random() * 0.34;
-      this.particles.push({
-        x,
-        y,
-        vx: Math.cos(a) * spd,
-        vy: Math.sin(a) * spd - (shape === 'confetti' ? 60 : 0),
-        size: shape === 'confetti' ? 5 + Math.random() * 5 : 3 + Math.random() * 5,
-        color,
-        stroke: shape === 'circle' ? null : INK,
-        life,
-        maxLife: life,
-        gravity: shape === 'confetti' ? 280 : shape === 'bubble' ? -60 : 120,
-        shape,
-        rot: Math.random() * Math.PI * 2,
-        vrot: (Math.random() - 0.5) * 12,
-      });
-    }
-  }
-
-  _spawnFloatingText(x, y, text, color = '#ffffff', scale = 1.0) {
-    this.floatingTexts.push({
-      x,
-      y,
-      vy: -56,
-      text,
-      color,
-      life: 0.95,
-      maxLife: 0.95,
-      scale,
-    });
-  }
-
-  _updateParticles(dt) {
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const pt = this.particles[i];
-      pt.life -= dt;
-      if (pt.life <= 0) {
-        this.particles.splice(i, 1);
-        continue;
+  _sendBuildSnapshot() {
+    const list = [];
+    for (const blk of this.blocks.values()) {
+      if (blk.owner === this.localSide) {
+        list.push({ col: blk.col, row: blk.row, level: blk.level, type: blk.type, owner: blk.owner });
       }
-      pt.vy += pt.gravity * dt;
-      pt.x += pt.vx * dt;
-      pt.y += pt.vy * dt;
-      pt.rot += pt.vrot * dt;
     }
+    this.onNetSend(MSG.BUILD_SNAPSHOT, { side: this.localSide, blocks: list });
   }
 
-  _updateFloatingTexts(dt) {
-    for (let i = this.floatingTexts.length - 1; i >= 0; i--) {
-      const ft = this.floatingTexts[i];
-      ft.life -= dt;
-      if (ft.life <= 0) {
-        this.floatingTexts.splice(i, 1);
-        continue;
-      }
-      ft.y += ft.vy * dt;
-      ft.vy *= Math.pow(0.25, dt);
-    }
+  _lerpRemotePlayer(p, dt) {
+    if (!p || !p.hasNetTarget) return;
+    const k = Math.min(1, dt * 14);
+    p.x += (p.netTargetX - p.x) * k;
+    p.y += (p.netTargetY - p.y) * k;
+    p.z += (p.netTargetZ - p.z) * k;
+    p.yaw += normAngle(p.netTargetYaw - p.yaw) * k;
   }
 
-  // ---------------------------------------------------------------------------
-  // Rendering (Vibrant Saturday-Morning Cartoon Style!)
-  // ---------------------------------------------------------------------------
-
-  _render() {
-    if (!this.ctx || !this.canvas) return;
-    if (this.viewW <= 1 || this.viewH <= 1) return;
-
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.scale(this.dpr, this.dpr);
-
-    // 1. Bright sky gradient backdrop
-    this._drawSky(ctx);
-
-    // 2. Back drifting clouds
-    this._drawClouds(ctx, 0);
-
-    // 3. Apply world camera transform (+ shake + subtle lobby bob)
-    ctx.save();
-    let shakeX = 0;
-    let shakeY = 0;
-    if (this.shakeTime > 0) {
-      shakeX = (Math.random() - 0.5) * 2 * this.shakeMag;
-      shakeY = (Math.random() - 0.5) * 2 * this.shakeMag;
-    }
-    const lobbyBob = this.phase === MATCH_PHASES.LOBBY ? Math.sin(this.elapsed * 1.4) * 6 : 0;
-    ctx.translate(this.viewW * 0.5 + shakeX, this.viewH * 0.5 + shakeY + lobbyBob);
-    ctx.scale(this.camScale, this.camScale);
-    ctx.translate(-this.camX, -this.camY);
-
-    // 4. Floating Sky Islands (cliff underside + lush grass deck + ice/shrink overlays)
-    this._drawIsland(ctx, 0);
-    this._drawIsland(ctx, 1);
-
-    // 5. Center Sky-Bridge (slams in during REVEAL!)
-    if (this.bridgeSlam > 0.02 || this.phase === MATCH_PHASES.LOBBY) {
-      this._drawBridge(ctx);
-    }
-
-    // 6. Pedestals
-    this._drawPedestal(ctx, 0);
-    this._drawPedestal(ctx, 1);
-
-    // 7. Build phase grid & blueprint highlight
-    if (this.phase === MATCH_PHASES.BUILD) {
-      this._drawBuildGrid(ctx);
-      this._drawBuildBlueprint(ctx);
-    }
-
-    // 8. Floor blocks (slime, spring, trapdoor)
-    this._drawFloorBlocks(ctx);
-
-    // 9. Banana peels & Scrap cubes
-    this._drawPeels(ctx);
-    if (this.phase === MATCH_PHASES.BUILD) {
-      this._drawScrapItems(ctx);
-    }
-
-    // 10. Depth-sorted solid blocks, players, chickens, landed crates
-    this._drawEntitiesSorted(ctx);
-
-    // 11. Airborne crates, tornado wind cones, mallet swings, projectiles
-    this._drawWindCones(ctx);
-    this._drawMalletSwings(ctx);
-    this._drawProjectiles(ctx);
-    this._drawAirborneCrates(ctx);
-
-    // 12. Particles & Comic Floating Texts
-    this._drawParticles(ctx);
-    this._drawFloatingTexts(ctx);
-
-    // 13. Secret Build Fog hiding opponent island!
-    if (this.fogProgress > 0.01) {
-      this._drawSecretFog(ctx);
-    }
-
-    ctx.restore();
-
-    // 14. Front drifting clouds & screen-space mutator overlays
-    this._drawClouds(ctx, 1);
-    if (this.activeMutator?.id === 'turbo_speed') {
-      this._drawSpeedLines(ctx);
-    }
-
-    // 15. Reveal comic banner directly on canvas for extra punch
-    if (this.phase === MATCH_PHASES.REVEAL) {
-      this._drawRevealCanvasBanner(ctx);
-    }
-
-    ctx.restore();
-  }
-
-  _drawSky(ctx) {
-    const grad = ctx.createLinearGradient(0, 0, 0, this.viewH);
-    if (this.activeMutator?.id === 'low_gravity') {
-      grad.addColorStop(0, '#5b21b6');
-      grad.addColorStop(0.55, '#8b5cf6');
-      grad.addColorStop(1, '#c4b5fd');
-    } else if (this.activeMutator?.id === 'slippery_ice') {
-      grad.addColorStop(0, '#0284c7');
-      grad.addColorStop(0.6, '#7dd3fc');
-      grad.addColorStop(1, '#e0f2fe');
-    } else {
-      grad.addColorStop(0, '#22a6f2');
-      grad.addColorStop(0.58, '#66d3fa');
-      grad.addColorStop(1, '#d8f6ff');
-    }
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, this.viewW, this.viewH);
-
-    // Soft cartoon sun glow in top right
-    const sunX = this.viewW * 0.84;
-    const sunY = this.viewH * 0.16;
-    const sunR = Math.min(this.viewW, this.viewH) * 0.11;
-    ctx.save();
-    ctx.fillStyle = 'rgba(255, 250, 190, 0.35)';
-    ctx.beginPath();
-    ctx.arc(sunX, sunY, sunR * 1.45, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#fff3a1';
-    ctx.beginPath();
-    ctx.arc(sunX, sunY, sunR * 0.82, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  _drawClouds(ctx, layer) {
-    ctx.save();
-    for (const c of this.clouds) {
-      if (c.layer !== layer) continue;
-      const sx = (c.x / (WORLD_WIDTH + 600) + 0.18) * this.viewW;
-      const sy = (c.y / (WORLD_HEIGHT + 340) + 0.14) * this.viewH;
-      const r = (layer === 0 ? 34 : 26) * c.scale;
-      ctx.save();
-      ctx.translate(sx, sy);
-      ctx.globalAlpha = layer === 0 ? 0.58 : 0.28;
-      ctx.fillStyle = '#ffffff';
-      ctx.beginPath();
-      ctx.arc(-r * 0.75, r * 0.15, r * 0.65, 0, Math.PI * 2);
-      ctx.arc(0, -r * 0.18, r * 0.85, 0, Math.PI * 2);
-      ctx.arc(r * 0.82, r * 0.12, r * 0.68, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-    ctx.restore();
-  }
-
-  _drawIsland(ctx, side) {
-    const startCol = side === 0 ? 0 : ISLAND_COLS + BRIDGE_COLS;
-    const x = startCol * TILE_SIZE;
-    const y = 0;
-    const w = ISLAND_COLS * TILE_SIZE;
-    const h = ISLAND_ROWS * TILE_SIZE;
-    const cliffH = 44;
-    const lobbyFloat = this.phase === MATCH_PHASES.LOBBY ? Math.sin(this.elapsed * 2.1 + side * Math.PI) * 8 : 0;
-
-    ctx.save();
-    ctx.translate(0, lobbyFloat);
-
-    // 3D-ish floating rocky underside cliff
-    ctx.fillStyle = '#6c4932';
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 5;
-    ctx.beginPath();
-    ctx.moveTo(x + 8, y + h - 8);
-    ctx.lineTo(x + w - 8, y + h - 8);
-    ctx.lineTo(x + w - 26, y + h + cliffH);
-    ctx.lineTo(x + w * 0.72, y + h + cliffH + 14);
-    ctx.lineTo(x + w * 0.5, y + h + cliffH + 4);
-    ctx.lineTo(x + w * 0.28, y + h + cliffH + 16);
-    ctx.lineTo(x + 26, y + h + cliffH);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Lighter dirt bevel band
-    ctx.fillStyle = '#9c6b43';
-    roundRectPath(ctx, x + 4, y + h - 14, w - 8, 28, 10);
-    ctx.fill();
-    ctx.stroke();
-
-    // Main outer island border backing
-    ctx.fillStyle = '#4e9f3d';
-    roundRectPath(ctx, x - 4, y - 4, w + 8, h + 8, 16);
-    ctx.fill();
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 5;
-    ctx.stroke();
-
-    // Draw individual walkable tiles with subtle lawn checkerboard
-    const isIce = this.activeMutator?.id === 'slippery_ice';
-    const ped = getPedestalTile(side);
-    for (let r = 0; r < ISLAND_ROWS; r++) {
-      for (let c = startCol; c < startCol + ISLAND_COLS; c++) {
-        const walkable = isTileWalkableBase(c, r, this.phase, this.shrinkLevel);
-        const tx = c * TILE_SIZE;
-        const ty = r * TILE_SIZE;
-        if (!walkable) {
-          // Eroded void gap!
-          ctx.fillStyle = 'rgba(27, 31, 59, 0.35)';
-          ctx.fillRect(tx + 2, ty + 2, TILE_SIZE - 4, TILE_SIZE - 4);
-          continue;
+  handleNetMessage(pkt) {
+    if (!pkt || typeof pkt !== 'object') return;
+    switch (pkt.type) {
+      case MSG.PHASE_CHANGE:
+        if (pkt.phase === MATCH_PHASES.REVEAL && this.phase !== MATCH_PHASES.REVEAL) {
+          this._enterRevealPhase(false);
+        } else if (pkt.phase === MATCH_PHASES.BRAWL && this.phase !== MATCH_PHASES.BRAWL) {
+          this._enterBrawlPhase(false);
         }
-        const checker = (c + r) % 2 === 0;
-        if (isIce) {
-          ctx.fillStyle = checker ? '#bae6fd' : '#7dd3fc';
-        } else if (side === 0) {
-          ctx.fillStyle = checker ? '#7ee05a' : '#6ed04b';
+        break;
+
+      case MSG.SYNC_POS: {
+        const opp = this.players[pkt.side];
+        if (opp && pkt.side !== this.localSide) {
+          opp.netTargetX = Number(pkt.x) || 0;
+          opp.netTargetY = Number(pkt.y) || 0;
+          opp.netTargetZ = Number(pkt.z) || 0;
+          opp.netTargetYaw = Number(pkt.yaw) || 0;
+          opp.hasNetTarget = true;
+          if (pkt.weapon) opp.weapon = pkt.weapon;
+          opp.bigHeadTimer = pkt.bigHead ? Math.max(opp.bigHeadTimer, 0.4) : 0;
+          opp.slipTimer = pkt.slip ? Math.max(opp.slipTimer, 0.4) : 0;
+          opp.falling = Boolean(pkt.falling);
+          opp.kos = Number(pkt.kos) || opp.kos;
+          opp.carryingChicken = typeof pkt.carryingChicken === 'number' ? pkt.carryingChicken : -1;
+        }
+        if (!this.isHost && typeof pkt.timeLeft === 'number') {
+          this.timeLeft = pkt.timeLeft;
+          if (typeof pkt.shrinkLevel === 'number' && pkt.shrinkLevel !== this.shrinkLevel) {
+            this.shrinkLevel = pkt.shrinkLevel;
+            this._triggerShrinkFall();
+          }
+          if (typeof pkt.shrinkWarn === 'boolean') this.shrinkWarn = pkt.shrinkWarn;
+        }
+        break;
+      }
+
+      case MSG.BUILD_SNAPSHOT:
+        if (Array.isArray(pkt.blocks)) {
+          for (const b of pkt.blocks) {
+            this._placeBlock(b.col, b.row, b.level || 0, b.type, b.owner);
+          }
+        }
+        break;
+
+      case MSG.BLOCK_UPDATE:
+        if (pkt.action === 'place') {
+          this._placeBlock(pkt.col, pkt.row, pkt.level || 0, pkt.blockType, pkt.owner);
+        } else if (pkt.action === 'remove') {
+          this._removeBlock(bKey(pkt.col, pkt.row, pkt.level || 0), true);
+        }
+        break;
+
+      case MSG.FIRE: {
+        const shooter = this.players[pkt.side];
+        if (shooter && pkt.side !== this.localSide) {
+          this._executeWeaponFire(shooter, pkt.weaponId, pkt.dirX, pkt.dirZ, false);
+        }
+        break;
+      }
+
+      case MSG.HIT: {
+        const target = this.players[pkt.targetSide];
+        if (target && pkt.targetSide === this.localSide) {
+          this._applyHit(target, pkt.dirX, pkt.dirZ, pkt.knockback, pkt.weaponId, 0);
+        }
+        break;
+      }
+
+      case MSG.CRATE_SPAWN:
+        this._createCrateObj(pkt.id, pkt.col, pkt.row, pkt.weaponId);
+        break;
+
+      case MSG.PICKUP_CRATE: {
+        const idx = this.crates.findIndex((c) => c.id === pkt.id);
+        if (idx >= 0) {
+          this.entityGroup.remove(this.crates[idx].mesh);
+          this.crates.splice(idx, 1);
+        }
+        break;
+      }
+
+      case MSG.CHICKEN_EVENT:
+        if (pkt.action === 'pickup') {
+          const ch = this.chickens[pkt.chickenSide];
+          if (ch) {
+            ch.state = 'carried';
+            ch.carrier = pkt.bySide;
+            this.players[pkt.bySide].carryingChicken = pkt.chickenSide;
+          }
+        }
+        break;
+
+      case MSG.MUTATOR:
+        if (pkt.mutator) {
+          this._activateMutator(pkt.mutator, pkt.duration || MUTATOR_DURATION, false);
         } else {
-          ctx.fillStyle = checker ? '#8ce05a' : '#79cf48';
+          this.activeMutator = null;
+          this.shrinkWarn = false;
+          this._updateTerrainMutatorMaterials();
         }
-        ctx.fillRect(tx, ty, TILE_SIZE, TILE_SIZE);
+        break;
 
-        // Ice gloss diagonal streak
-        if (isIce && checker) {
-          ctx.fillStyle = 'rgba(255,255,255,0.32)';
-          ctx.fillRect(tx + 4, ty + 4, TILE_SIZE - 8, 5);
-        }
+      case MSG.GAME_OVER:
+        this._lastWinnerSent = true;
+        this.phase = MATCH_PHASES.GAME_OVER;
+        this._setCrosshairVisible(false);
+        this.onPhaseChange(this.phase);
+        this.onGameOver({
+          ...pkt,
+          winner: pkt.winnerSide === this.localSide ? 'me' : 'opp',
+        });
+        break;
 
-        // Shrinking island pulsing red warning cracks!
-        if (this.shrinkWarn && !isTileWalkableBase(c, r, this.phase, this.pendingShrinkTarget)) {
-          const pulse = 0.4 + 0.4 * Math.sin(this.elapsed * 16);
-          ctx.fillStyle = `rgba(239, 68, 68, ${pulse})`;
-          ctx.fillRect(tx, ty, TILE_SIZE, TILE_SIZE);
-          ctx.strokeStyle = '#7f1d1d';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.moveTo(tx + 6, ty + 8);
-          ctx.lineTo(tx + 22, ty + 24);
-          ctx.lineTo(tx + 36, ty + 14);
-          ctx.stroke();
-        }
-      }
-    }
-
-    // Team-tinted subtle border strip on inner deck edge
-    ctx.strokeStyle = side === 0 ? 'rgba(59, 130, 246, 0.45)' : 'rgba(255, 107, 74, 0.45)';
-    ctx.lineWidth = 4;
-    roundRectPath(ctx, x + 2, y + 2, w - 4, h - 4, 12);
-    ctx.stroke();
-
-    // Cute dangling grass tuft fringe along bottom edge
-    ctx.fillStyle = '#5bb83c';
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 2.5;
-    for (let i = 0; i < ISLAND_COLS; i++) {
-      const gx = x + i * TILE_SIZE + TILE_SIZE * 0.5;
-      const gy = y + h;
-      ctx.beginPath();
-      ctx.moveTo(gx - 10, gy - 2);
-      ctx.quadraticCurveTo(gx, gy + 12, gx + 10, gy - 2);
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    // Subtle pedestal marker glow under island tile
-    const pedPos = this._tileCenter(ped.col, ped.row);
-    ctx.fillStyle = side === 0 ? 'rgba(59,130,246,0.22)' : 'rgba(255,107,74,0.22)';
-    ctx.beginPath();
-    ctx.arc(pedPos.x, pedPos.y, TILE_SIZE * 0.72, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.restore();
-  }
-
-  _drawBridge(ctx) {
-    const bx = ISLAND_COLS * TILE_SIZE;
-    const by = BRIDGE_ROW_START * TILE_SIZE;
-    const bw = BRIDGE_COLS * TILE_SIZE;
-    const bh = BRIDGE_ROWS * TILE_SIZE;
-    const dropOffset = (1 - this.bridgeSlam) * -280;
-
-    ctx.save();
-    ctx.translate(0, dropOffset);
-
-    // Bridge underside shadow bevel
-    ctx.fillStyle = '#5c3c24';
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 4;
-    roundRectPath(ctx, bx - 4, by + 10, bw + 8, bh + 6, 8);
-    ctx.fill();
-    ctx.stroke();
-
-    // Wooden planks
-    const plankCount = 9;
-    const plankW = bw / plankCount;
-    for (let i = 0; i < plankCount; i++) {
-      ctx.fillStyle = i % 2 === 0 ? '#c78a4e' : '#b5783d';
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 3;
-      ctx.fillRect(bx + i * plankW, by, plankW + 1, bh);
-      ctx.strokeRect(bx + i * plankW, by, plankW + 1, bh);
-      // Nail dots
-      ctx.fillStyle = '#5c3c24';
-      ctx.beginPath();
-      ctx.arc(bx + i * plankW + plankW * 0.5, by + 9, 2.5, 0, Math.PI * 2);
-      ctx.arc(bx + i * plankW + plankW * 0.5, by + bh - 9, 2.5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Thick side guard ropes
-    ctx.strokeStyle = '#fde68a';
-    ctx.lineWidth = 6;
-    ctx.beginPath();
-    ctx.moveTo(bx - 2, by + 4);
-    ctx.lineTo(bx + bw + 2, by + 4);
-    ctx.moveTo(bx - 2, by + bh - 4);
-    ctx.lineTo(bx + bw + 2, by + bh - 4);
-    ctx.stroke();
-
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(bx - 2, by + 1);
-    ctx.lineTo(bx + bw + 2, by + 1);
-    ctx.moveTo(bx - 2, by + bh - 1);
-    ctx.lineTo(bx + bw + 2, by + bh - 1);
-    ctx.stroke();
-
-    ctx.restore();
-  }
-
-  _drawPedestal(ctx, side) {
-    const ped = getPedestalTile(side);
-    const pos = this._tileCenter(ped.col, ped.row);
-    const team = TEAM_COLORS[side];
-    const pulse = 1 + Math.sin(this.elapsed * 3.5 + side) * 0.08;
-
-    ctx.save();
-    ctx.translate(pos.x, pos.y);
-    // Glow ring
-    ctx.strokeStyle = team.accent;
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.arc(0, 0, 22 * pulse, 0, Math.PI * 2);
-    ctx.stroke();
-
-    // Stone altar disc
-    ctx.fillStyle = '#f1f5f9';
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 3.5;
-    ctx.beginPath();
-    ctx.arc(0, 0, 19, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = team.body;
-    ctx.beginPath();
-    ctx.arc(0, 0, 12, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  _drawBuildGrid(ctx) {
-    const startCol = this.localSide === 0 ? 0 : ISLAND_COLS + BRIDGE_COLS;
-    ctx.save();
-    ctx.strokeStyle = 'rgba(27, 31, 59, 0.18)';
-    ctx.lineWidth = 1.5;
-    for (let c = startCol; c <= startCol + ISLAND_COLS; c++) {
-      ctx.beginPath();
-      ctx.moveTo(c * TILE_SIZE, 0);
-      ctx.lineTo(c * TILE_SIZE, ISLAND_ROWS * TILE_SIZE);
-      ctx.stroke();
-    }
-    for (let r = 0; r <= ISLAND_ROWS; r++) {
-      ctx.beginPath();
-      ctx.moveTo(startCol * TILE_SIZE, r * TILE_SIZE);
-      ctx.lineTo((startCol + ISLAND_COLS) * TILE_SIZE, r * TILE_SIZE);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  _drawBuildBlueprint(ctx) {
-    const p = this.players[this.localSide];
-    if (!p) return;
-    const tile = this._getBuildTargetTile(p);
-    if (!tile) return;
-    const tx = tile.col * TILE_SIZE;
-    const ty = tile.row * TILE_SIZE;
-
-    ctx.save();
-    if (this.removeMode) {
-      const b = this.blocks.get(tileKey(tile.col, tile.row));
-      const canRemove = Boolean(b && b.owner === this.localSide);
-      ctx.fillStyle = canRemove ? 'rgba(239, 68, 68, 0.42)' : 'rgba(148, 163, 184, 0.25)';
-      ctx.strokeStyle = canRemove ? '#ef4444' : '#64748b';
-      ctx.lineWidth = 3.5;
-      ctx.setLineDash([6, 4]);
-      roundRectPath(ctx, tx + 2, ty + 2, TILE_SIZE - 4, TILE_SIZE - 4, 6);
-      ctx.fill();
-      ctx.stroke();
-    } else {
-      const check = this._canPlaceBlock(this.localSide, tile.col, tile.row, this.selectedBlock);
-      ctx.fillStyle = check.ok ? 'rgba(34, 197, 94, 0.36)' : 'rgba(239, 68, 68, 0.36)';
-      ctx.strokeStyle = check.ok ? '#16a34a' : '#dc2626';
-      ctx.lineWidth = 3.5;
-      roundRectPath(ctx, tx + 2, ty + 2, TILE_SIZE - 4, TILE_SIZE - 4, 6);
-      ctx.fill();
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  _drawFloorBlocks(ctx) {
-    for (const b of this.blocks.values()) {
-      const def = BLOCKS[b.type];
-      if (!def || def.solid) continue;
-      const tx = b.col * TILE_SIZE;
-      const ty = b.row * TILE_SIZE;
-      const cx = tx + TILE_SIZE * 0.5;
-      const cy = ty + TILE_SIZE * 0.5;
-
-      ctx.save();
-      if (b.type === 'slime') {
-        ctx.fillStyle = '#84cc16';
-        ctx.strokeStyle = INK;
-        ctx.lineWidth = 3;
-        roundRectPath(ctx, tx + 3, ty + 3, TILE_SIZE - 6, TILE_SIZE - 6, 12);
-        ctx.fill();
-        ctx.stroke();
-        // Glossy slime bubbles
-        const bt = this.elapsed * 3 + b.col + b.row;
-        ctx.fillStyle = '#bef264';
-        ctx.beginPath();
-        ctx.arc(cx - 8, cy - 5 + Math.sin(bt) * 2, 5.5, 0, Math.PI * 2);
-        ctx.arc(cx + 9, cy + 6 + Math.cos(bt * 1.2) * 2, 4, 0, Math.PI * 2);
-        ctx.arc(cx + 6, cy - 9, 2.8, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (b.type === 'spring') {
-        // Base metal pad
-        ctx.fillStyle = '#475569';
-        ctx.strokeStyle = INK;
-        ctx.lineWidth = 3;
-        roundRectPath(ctx, tx + 4, ty + 4, TILE_SIZE - 8, TILE_SIZE - 8, 8);
-        ctx.fill();
-        ctx.stroke();
-
-        // Animated coil bounce plate
-        const lift = b.coilTimer > 0 ? Math.sin(b.coilTimer * 28) * 6 + 6 : 0;
-        ctx.fillStyle = '#ef4444';
-        ctx.beginPath();
-        ctx.arc(cx, cy - lift, 14, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = '#fde047';
-        ctx.beginPath();
-        ctx.arc(cx, cy - lift, 7.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      } else if (b.type === 'trapdoor') {
-        if (b.state === 'open') {
-          // Terrifying dark void pit!
-          ctx.fillStyle = '#0f172a';
-          ctx.strokeStyle = INK;
-          ctx.lineWidth = 3;
-          roundRectPath(ctx, tx + 2, ty + 2, TILE_SIZE - 4, TILE_SIZE - 4, 4);
-          ctx.fill();
-          ctx.stroke();
-          // Open flipped door slab
-          ctx.fillStyle = '#8b5e34';
-          ctx.fillRect(tx + 2, ty - 6, TILE_SIZE - 4, 9);
-          ctx.strokeRect(tx + 2, ty - 6, TILE_SIZE - 4, 9);
-        } else if (b.owner === this.localSide) {
-          // Owner sees sneaky dashed hatch seams & tiny handle!
-          ctx.strokeStyle = 'rgba(27, 31, 59, 0.7)';
-          ctx.lineWidth = 2.5;
-          ctx.setLineDash([5, 4]);
-          roundRectPath(ctx, tx + 4, ty + 4, TILE_SIZE - 8, TILE_SIZE - 8, 4);
-          ctx.stroke();
-          ctx.setLineDash([]);
-          // Tiny metal hatch handle
-          ctx.fillStyle = '#fde047';
-          ctx.strokeStyle = INK;
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.arc(cx + 9, cy, 4, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-        }
-        // IMPORTANT: Opponent sees NOTHING — looks 100% identical to island grass!
-      }
-      ctx.restore();
+      default:
+        break;
     }
   }
 
-  _drawEntitiesSorted(ctx) {
-    const drawList = [];
-
-    // Solid blocks
-    for (const b of this.blocks.values()) {
-      const def = BLOCKS[b.type];
-      if (!def || !def.solid) continue;
-      drawList.push({ sortY: (b.row + 1) * TILE_SIZE, kind: 'block', data: b });
-    }
-
-    // Landed mystery crates
-    for (const c of this.crates) {
-      if (!c.landed) continue;
-      drawList.push({ sortY: c.y, kind: 'crate', data: c });
-    }
-
-    // Ground/pedestal chickens
-    for (const ch of this.chickens) {
-      if (ch.state === 'carried') continue;
-      drawList.push({ sortY: ch.y, kind: 'chicken', data: ch });
-    }
-
-    // Players
-    for (const p of this.players) {
-      if (p.respawnTimer > 0 && !p.falling) continue;
-      if (this.phase === MATCH_PHASES.BUILD && p.side !== this.localSide && this.fogProgress > 0.85) continue;
-      drawList.push({ sortY: p.y + 8, kind: 'player', data: p });
-    }
-
-    drawList.sort((a, b) => a.sortY - b.sortY);
-
-    for (const item of drawList) {
-      if (item.kind === 'block') this._drawSolidBlock(ctx, item.data);
-      else if (item.kind === 'crate') this._drawCrate(ctx, item.data);
-      else if (item.kind === 'chicken') this._drawChicken(ctx, item.data);
-      else if (item.kind === 'player') this._drawPlayer(ctx, item.data);
-    }
-  }
-
-  _drawSolidBlock(ctx, b) {
-    const tx = b.col * TILE_SIZE;
-    const ty = b.row * TILE_SIZE;
-    const cx = tx + TILE_SIZE * 0.5;
-    const cy = ty + TILE_SIZE * 0.5;
-    const wob = b.wobbleTimer > 0 ? Math.sin(this.elapsed * 40) * 0.14 * (b.wobbleTimer / 0.35) : 0;
-
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.scale(1 + wob, 1 - wob);
-    const x = -TILE_SIZE * 0.5 + 2;
-    const y = -TILE_SIZE * 0.5 + 2;
-    const s = TILE_SIZE - 4;
-
-    if (b.type === 'cardboard') {
-      ctx.fillStyle = b.hurtFlash > 0 ? '#ffffff' : '#d4a373';
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 3.5;
-      roundRectPath(ctx, x, y - 4, s, s + 4, 6);
-      ctx.fill();
-      ctx.stroke();
-      // Kraft tape stripe
-      ctx.fillStyle = '#faedcd';
-      ctx.fillRect(x + s * 0.36, y - 3, s * 0.28, s + 2);
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(x + s * 0.36, y - 3, s * 0.28, s + 2);
-    } else if (b.type === 'fridge') {
-      ctx.fillStyle = b.hurtFlash > 0 ? '#ffffff' : '#e0f2fe';
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 3.5;
-      roundRectPath(ctx, x, y - 8, s, s + 8, 8);
-      ctx.fill();
-      ctx.stroke();
-      // Freezer seam
-      ctx.strokeStyle = '#94a3b8';
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.moveTo(x + 3, y + 6);
-      ctx.lineTo(x + s - 3, y + 6);
-      ctx.stroke();
-      // Chrome handle
-      ctx.fillStyle = '#64748b';
-      roundRectPath(ctx, x + s - 10, y + 11, 5, 16, 2);
-      ctx.fill();
-      // Metallic sheen
-      ctx.fillStyle = 'rgba(255,255,255,0.65)';
-      ctx.fillRect(x + 5, y - 3, 6, s - 4);
-      // Cute magnet sticker
-      ctx.fillStyle = '#ff6b4a';
-      ctx.beginPath();
-      ctx.arc(x + 14, y - 1, 3.5, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (b.type === 'mattress') {
-      ctx.fillStyle = b.hurtFlash > 0 ? '#ffffff' : '#f472b6';
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 3.5;
-      roundRectPath(ctx, x, y - 5, s, s + 5, 11);
-      ctx.fill();
-      ctx.stroke();
-      // Puffy white stripe top
-      ctx.fillStyle = '#fce7f3';
-      roundRectPath(ctx, x + 5, y, s - 10, s - 10, 7);
-      ctx.fill();
-      // Quilted button tufts
-      ctx.fillStyle = '#db2777';
-      const pts = [[-7, -5], [7, -5], [-7, 5], [7, 5]];
-      for (const [px, py] of pts) {
-        ctx.beginPath();
-        ctx.arc(px, py - 2, 2.5, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // Progressive crack overlay when damaged
-    if (b.hp < b.maxHp) {
-      const ratio = b.hp / b.maxHp;
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.moveTo(-8, -8);
-      ctx.lineTo(0, 0);
-      ctx.lineTo(6, -6);
-      if (ratio < 0.6) {
-        ctx.moveTo(0, 0);
-        ctx.lineTo(-4, 11);
-        ctx.moveTo(2, 2);
-        ctx.lineTo(11, 9);
-      }
-      ctx.stroke();
-    }
-
-    ctx.restore();
-  }
-
-  _drawPlayer(ctx, p) {
-    const team = TEAM_COLORS[p.side];
-    const isLocal = p.side === this.localSide;
-    const isInvulnBlink = p.invulnTimer > 0 && Math.floor(this.elapsed * 16) % 2 === 0;
-    const scaleFall = p.falling ? clamp(p.fallTimer / 0.55, 0.08, 1) : 1;
-    const speed = Math.hypot(p.vx, p.vy);
-    const bob = p.falling ? 0 : Math.abs(Math.sin(p.walkCycle)) * (speed > 20 ? 5 : 1.5);
-    const headMult = p.bigHeadTimer > 0 ? 1.95 : 1.0;
-
-    ctx.save();
-    ctx.translate(p.x, p.y);
-    if (p.falling) {
-      ctx.rotate((1 - scaleFall) * 7);
-      ctx.scale(scaleFall, scaleFall);
-    }
-
-    if (isInvulnBlink) {
-      ctx.globalAlpha = 0.52;
-    }
-
-    // Ground drop shadow
-    if (!p.falling) {
-      ctx.fillStyle = 'rgba(27, 31, 59, 0.25)';
-      ctx.beginPath();
-      ctx.ellipse(0, 14, 16, 7.5, 0, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Subtle local player marker ring
-    if (isLocal && !p.falling && this.phase !== MATCH_PHASES.LOBBY) {
-      ctx.strokeStyle = '#fde047';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.ellipse(0, 14, 20, 10, 0, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-
-    ctx.save();
-    ctx.translate(0, -bob);
-    ctx.scale(p.squashX, p.squashY);
-
-    // Animated stubby legs
-    const legSwing = speed > 20 ? Math.sin(p.walkCycle) * 6 : 0;
-    ctx.fillStyle = team.dark;
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.ellipse(-6, 11 + legSwing * 0.4, 5.5, 6.5, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.ellipse(6, 11 - legSwing * 0.4, 5.5, 6.5, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    // Cute bean body
-    ctx.fillStyle = p.hitFlash > 0 ? '#ffffff' : team.body;
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 3.5;
-    ctx.beginPath();
-    ctx.ellipse(0, -1, 16, 15, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    // Glossy body highlight
-    ctx.fillStyle = 'rgba(255,255,255,0.35)';
-    ctx.beginPath();
-    ctx.ellipse(-5, -8, 6, 3.5, -0.4, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Googly-eyed head (inflates HUGE with Big-Head Ray!)
-    ctx.save();
-    ctx.translate(0, -10 - (headMult - 1) * 11);
-    ctx.scale(headMult, headMult);
-
-    if (p.bigHeadTimer > 0) {
-      // Inflated pink-tinted balloon head circle behind eyes!
-      ctx.fillStyle = p.hitFlash > 0 ? '#ffffff' : team.body;
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 2.6;
-      ctx.beginPath();
-      ctx.arc(0, 0, 14, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      // Bandanna stripe
-      ctx.fillStyle = team.accent;
-      ctx.fillRect(-13, -7, 26, 4.5);
-    }
-
-    // Team headband / plunger hat accent
-    const lookX = Math.cos(p.aimAngle) * 2.5;
-    const lookY = Math.sin(p.aimAngle) * 1.8;
-
-    // Two expressive googly eyes tracking aim!
-    for (const sideEye of [-1, 1]) {
-      const ex = sideEye * 5.8 + lookX * 0.45;
-      const ey = -1 + lookY * 0.45;
-      ctx.fillStyle = '#ffffff';
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 2.4;
-      ctx.beginPath();
-      ctx.arc(ex, ey, sideEye === -1 ? 5.6 : 5.0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      // Pupil
-      ctx.fillStyle = INK;
-      ctx.beginPath();
-      ctx.arc(ex + Math.cos(p.aimAngle) * 2.1, ey + Math.sin(p.aimAngle) * 1.8, 2.3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-
-    // Weapon in hand (during Brawl)
-    if (this.phase === MATCH_PHASES.BRAWL && !p.falling) {
-      this._drawHeldWeapon(ctx, p);
-    }
-
-    // Waving hand in Lobby!
-    if (this.phase === MATCH_PHASES.LOBBY) {
-      const wave = Math.sin(this.elapsed * 8 + p.side) * 0.6;
-      ctx.save();
-      ctx.translate(p.side === 0 ? 15 : -15, -2);
-      ctx.rotate(wave);
-      ctx.fillStyle = team.light;
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 2.8;
-      ctx.beginPath();
-      ctx.arc(0, -10, 5.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Dizzy spinning stars when slipping on banana!
-    if (p.slipTimer > 0) {
-      for (let i = 0; i < 3; i++) {
-        const a = this.elapsed * 9 + (i * Math.PI * 2) / 3;
-        const sx = Math.cos(a) * 16;
-        const sy = -28 + Math.sin(a) * 6;
-        ctx.fillStyle = '#fde047';
-        ctx.strokeStyle = INK;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(sx, sy, 4, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
-    }
-
-    // Carried Golden Rubber Chicken sitting hilariously on top of head!
-    if (p.carryingChicken >= 0) {
-      ctx.save();
-      ctx.translate(0, -28 - (headMult - 1) * 16);
-      this._drawChickenSprite(ctx, p.carryingChicken, 0.78);
-      ctx.restore();
-    }
-
-    ctx.restore();
-    ctx.restore();
-  }
-
-  _drawHeldWeapon(ctx, p) {
-    ctx.save();
-    ctx.rotate(p.aimAngle);
-    ctx.translate(16, 4);
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 2.5;
-
-    if (p.weapon === 'plunger') {
-      ctx.fillStyle = '#b45309';
-      ctx.fillRect(-4, -2.5, 16, 5);
-      ctx.strokeRect(-4, -2.5, 16, 5);
-      ctx.fillStyle = '#ef4444';
-      ctx.beginPath();
-      ctx.arc(14, 0, 6.5, -Math.PI * 0.5, Math.PI * 0.5, false);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    } else if (p.weapon === 'tornado') {
-      ctx.fillStyle = '#06b6d4';
-      roundRectPath(ctx, -4, -6, 18, 12, 4);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#cffafe';
-      ctx.fillRect(14, -8, 5, 16);
-      ctx.strokeRect(14, -8, 5, 16);
-    } else if (p.weapon === 'banana') {
-      ctx.fillStyle = '#facc15';
-      roundRectPath(ctx, -4, -6, 18, 12, 4);
-      ctx.fill();
-      ctx.stroke();
-    } else if (p.weapon === 'mallet') {
-      ctx.fillStyle = '#92400e';
-      ctx.fillRect(-4, -2.5, 16, 5);
-      ctx.strokeRect(-4, -2.5, 16, 5);
-      ctx.fillStyle = '#fb923c';
-      roundRectPath(ctx, 10, -10, 12, 20, 4);
-      ctx.fill();
-      ctx.stroke();
-    } else if (p.weapon === 'bighead') {
-      ctx.fillStyle = '#d946ef';
-      roundRectPath(ctx, -4, -5, 18, 10, 5);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#f0abfc';
-      ctx.beginPath();
-      ctx.arc(15, 0, 4, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  _drawChicken(ctx, ch) {
-    const bounce = Math.abs(Math.sin(ch.bobPhase)) * 7;
-    ctx.save();
-    ctx.translate(ch.x, ch.y);
-
-    if (ch.state === 'dropped') {
-      // Flashing rescue beacon halo
-      const ring = 18 + Math.sin(this.elapsed * 10) * 4;
-      ctx.strokeStyle = '#fde047';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.arc(0, 4, ring, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-
-    // Ground shadow
-    ctx.fillStyle = 'rgba(27, 31, 59, 0.25)';
-    ctx.beginPath();
-    ctx.ellipse(0, 12, 13, 6, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.translate(0, -bounce - 6);
-    this._drawChickenSprite(ctx, ch.side, 1.0);
-    ctx.restore();
-  }
-
-  _drawChickenSprite(ctx, side, scale) {
-    ctx.save();
-    ctx.scale(side === 0 ? scale : -scale, scale);
-
-    // Golden rubber chicken body
-    ctx.fillStyle = '#ffd60a';
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.ellipse(0, 2, 12, 13, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    // Red comb on head
-    ctx.fillStyle = '#ef4444';
-    ctx.beginPath();
-    ctx.arc(-3, -12, 4.5, 0, Math.PI * 2);
-    ctx.arc(2, -13, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    // Little wing
-    ctx.fillStyle = '#facc15';
-    ctx.beginPath();
-    ctx.ellipse(-6, 4, 5, 7, -0.4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    // Orange beak
-    ctx.fillStyle = '#ff7b00';
-    ctx.beginPath();
-    ctx.moveTo(9, -3);
-    ctx.lineTo(18, -1);
-    ctx.lineTo(9, 4);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Googly chicken eye
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.arc(5, -4, 4.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = INK;
-    ctx.beginPath();
-    ctx.arc(6.5, -4, 2, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Sparkle highlight
-    ctx.fillStyle = 'rgba(255,255,255,0.7)';
-    ctx.beginPath();
-    ctx.ellipse(-4, -3, 3, 5, 0.3, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.restore();
-  }
-
-  _drawCrate(ctx, c) {
-    const bob = c.landed ? Math.sin(c.bobPhase) * 3 : 0;
-    ctx.save();
-    ctx.translate(c.x, c.y - c.z + bob);
-
-    // Parachute canopy while falling!
-    if (!c.landed) {
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(-12, -14);
-      ctx.lineTo(-22, -40);
-      ctx.moveTo(12, -14);
-      ctx.lineTo(22, -40);
-      ctx.stroke();
-      ctx.fillStyle = '#ff6b4a';
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.arc(0, -40, 24, Math.PI, 0, false);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    // Rainbow mystery box!
-    const grad = ctx.createLinearGradient(-15, -15, 15, 15);
-    grad.addColorStop(0, '#f43f5e');
-    grad.addColorStop(0.33, '#facc15');
-    grad.addColorStop(0.66, '#22c55e');
-    grad.addColorStop(1, '#3b82f6');
-    ctx.fillStyle = grad;
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 3.5;
-    roundRectPath(ctx, -15, -15, 30, 30, 7);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 3;
-    ctx.font = `900 22px ${FONT_STACK}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.strokeText('?', 0, 1);
-    ctx.fillText('?', 0, 1);
-    ctx.restore();
-  }
-
-  _drawAirborneCrates(ctx) {
-    for (const c of this.crates) {
-      if (c.landed) continue;
-      // Drop shadow on bridge
-      const sh = clamp(1 - c.z / 300, 0.25, 1);
-      ctx.fillStyle = `rgba(27,31,59,${0.25 * sh})`;
-      ctx.beginPath();
-      ctx.ellipse(c.x, c.y + 8, 16 * sh, 8 * sh, 0, 0, Math.PI * 2);
-      ctx.fill();
-      this._drawCrate(ctx, c);
-    }
-  }
-
-  _drawScrapItems(ctx) {
-    for (const s of this.scrapItems) {
-      if (s.side !== this.localSide && this.fogProgress > 0.7) continue;
-      const bob = Math.sin(s.bobPhase) * 3.5;
-      const spinScale = Math.cos(s.bobPhase * 0.7);
-      ctx.save();
-      ctx.translate(s.x, s.y + bob);
-      ctx.scale(s.spawnPop, s.spawnPop);
-      // Soft yellow glow
-      ctx.fillStyle = 'rgba(253, 224, 71, 0.35)';
-      ctx.beginPath();
-      ctx.arc(0, 0, 13, 0, Math.PI * 2);
-      ctx.fill();
-      // Spinning scrap cube
-      ctx.fillStyle = '#fde047';
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 2.5;
-      const w = Math.max(6, Math.abs(spinScale) * 16);
-      roundRectPath(ctx, -w * 0.5, -8, w, 16, 4);
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
-
-  _drawPeels(ctx) {
-    for (const peel of this.peels) {
-      ctx.save();
-      ctx.translate(peel.x, peel.y);
-      ctx.scale(peel.spawnPop, peel.spawnPop);
-      ctx.fillStyle = '#fde047';
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.ellipse(-7, 2, 8, 4, -0.4, 0, Math.PI * 2);
-      ctx.ellipse(7, 2, 8, 4, 0.4, 0, Math.PI * 2);
-      ctx.ellipse(0, -4, 4, 7, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
-
-  _drawProjectiles(ctx) {
-    for (const pr of this.projectiles) {
-      ctx.save();
-      ctx.translate(pr.x, pr.y);
-      ctx.rotate(pr.angle);
-      const sc = pr.big ? 2.1 : 1.0;
-      ctx.scale(sc, sc);
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 2.5;
-
-      if (pr.weapon === 'plunger') {
-        ctx.fillStyle = '#b45309';
-        ctx.fillRect(-10, -2.5, 14, 5);
-        ctx.strokeRect(-10, -2.5, 14, 5);
-        ctx.fillStyle = '#ef4444';
-        ctx.beginPath();
-        ctx.arc(6, 0, 6.5, -Math.PI * 0.5, Math.PI * 0.5, false);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      } else if (pr.weapon === 'banana') {
-        ctx.fillStyle = '#facc15';
-        ctx.beginPath();
-        ctx.arc(0, 0, 10, 0.3, Math.PI - 0.3, false);
-        ctx.quadraticCurveTo(0, 4, -9, 3);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      } else if (pr.weapon === 'bighead') {
-        ctx.fillStyle = '#e879f9';
-        ctx.beginPath();
-        ctx.arc(0, 0, 9, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.arc(2, -2, 3.5, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-    }
-  }
-
-  _drawWindCones(ctx) {
-    for (const wc of this.windCones) {
-      const alpha = clamp(wc.life / wc.maxLife, 0, 1);
-      ctx.save();
-      ctx.translate(wc.x, wc.y);
-      ctx.rotate(wc.angle);
-      ctx.globalAlpha = alpha * 0.65;
-      ctx.fillStyle = '#67e8f9';
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.arc(0, 0, wc.range, -wc.coneAngle * 0.5, wc.coneAngle * 0.5);
-      ctx.closePath();
-      ctx.fill();
-      // Swirling wind streaks
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 3.5;
-      for (let i = 0; i < 3; i++) {
-        const rr = wc.range * (0.35 + ((this.elapsed * 3.5 + i * 0.33) % 0.65));
-        ctx.beginPath();
-        ctx.arc(0, 0, rr, -wc.coneAngle * 0.35, wc.coneAngle * 0.35);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-  }
-
-  _drawMalletSwings(ctx) {
-    for (const ms of this.malletSwings) {
-      const alpha = clamp(ms.life / ms.maxLife, 0, 1);
-      ctx.save();
-      ctx.translate(ms.x, ms.y);
-      ctx.rotate(ms.angle);
-      ctx.globalAlpha = alpha;
-      ctx.strokeStyle = '#ff9f1c';
-      ctx.lineWidth = 14 * alpha + 4;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.arc(0, 0, ms.range * 0.85, -ms.arcAngle * 0.48, ms.arcAngle * 0.48);
-      ctx.stroke();
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 4;
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
-
-  _drawSecretFog(ctx) {
-    const oppSide = 1 - this.localSide;
-    const edgeBaseX = oppSide === 0
-      ? (ISLAND_COLS + BRIDGE_COLS - 0.5) * TILE_SIZE
-      : (ISLAND_COLS + 0.5) * TILE_SIZE;
-    const startX = oppSide === 0 ? -240 : edgeBaseX;
-    const width = oppSide === 0 ? edgeBaseX + 240 : WORLD_WIDTH - edgeBaseX + 240;
-    const slideOffset = (1 - this.fogProgress) * (oppSide === 0 ? -width : width);
-
-    ctx.save();
-    ctx.translate(slideOffset, 0);
-    // Opaque sky-cloud curtain hiding opponent fort completely
-    ctx.fillStyle = '#e0f2fe';
-    ctx.fillRect(startX, -140, width, WORLD_HEIGHT + 300);
-
-    // Billowing fluffy cloud bumps along the curtain edge
-    const edgeX = oppSide === 0 ? startX + width : startX;
-    ctx.fillStyle = '#ffffff';
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 5;
-    for (let i = -2; i <= ISLAND_ROWS + 2; i++) {
-      const cy = i * TILE_SIZE + Math.sin(this.elapsed * 2 + i) * 6;
-      ctx.beginPath();
-      ctx.arc(edgeX, cy, 42, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    }
-    // Re-fill inside to keep it clean & fluffy
-    ctx.fillRect(oppSide === 0 ? startX : edgeX, -140, width, WORLD_HEIGHT + 300);
-
-    // Big playful label on cloud fog near the curtain edge (stays readable during Build zoom)
-    const labelX = oppSide === 0 ? edgeX - 110 : edgeX + 110;
-    ctx.fillStyle = '#38bdf8';
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 5;
-    ctx.font = `900 28px ${FONT_STACK}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.save();
-    ctx.translate(labelX, WORLD_HEIGHT * 0.48);
-    ctx.rotate(oppSide === 0 ? -Math.PI / 2 : Math.PI / 2);
-    ctx.strokeText('SECRET FORT!', 0, 0);
-    ctx.fillText('SECRET FORT!', 0, 0);
-    ctx.restore();
-    ctx.restore();
-  }
-
-  _drawParticles(ctx) {
-    for (const pt of this.particles) {
-      const alpha = clamp(pt.life / pt.maxLife, 0, 1);
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.translate(pt.x, pt.y);
-      ctx.rotate(pt.rot);
-      ctx.fillStyle = pt.color;
-      if (pt.shape === 'confetti' || pt.shape === 'rect') {
-        ctx.fillRect(-pt.size * 0.6, -pt.size * 0.4, pt.size * 1.2, pt.size * 0.8);
-        if (pt.stroke) {
-          ctx.strokeStyle = pt.stroke;
-          ctx.lineWidth = 1.5;
-          ctx.strokeRect(-pt.size * 0.6, -pt.size * 0.4, pt.size * 1.2, pt.size * 0.8);
-        }
-      } else {
-        ctx.beginPath();
-        ctx.arc(0, 0, pt.size, 0, Math.PI * 2);
-        ctx.fill();
-        if (pt.stroke) {
-          ctx.strokeStyle = pt.stroke;
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-        }
-      }
-      ctx.restore();
-    }
-  }
-
-  _drawFloatingTexts(ctx) {
-    ctx.save();
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    for (const ft of this.floatingTexts) {
-      const t = 1 - ft.life / ft.maxLife;
-      const pop = t < 0.16 ? easeOutBack(t / 0.16) : 1;
-      const alpha = t > 0.72 ? clamp((1 - t) / 0.28, 0, 1) : 1;
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.translate(ft.x, ft.y);
-      ctx.scale(ft.scale * pop, ft.scale * pop);
-      ctx.font = `900 22px ${FONT_STACK}`;
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 5;
-      ctx.lineJoin = 'round';
-      ctx.strokeText(ft.text, 0, 0);
-      ctx.fillStyle = ft.color;
-      ctx.fillText(ft.text, 0, 0);
-      ctx.restore();
-    }
-    ctx.restore();
-  }
-
-  _drawSpeedLines(ctx) {
-    ctx.save();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
-    ctx.lineWidth = 3;
-    for (let i = 0; i < 8; i++) {
-      const y = ((i * 89 + this.elapsed * 90) % this.viewH);
-      const side = i % 2 === 0 ? 0 : this.viewW - 90;
-      ctx.beginPath();
-      ctx.moveTo(side, y);
-      ctx.lineTo(side + 90, y);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  _drawRevealCanvasBanner(ctx) {
-    const t = clamp(this.phaseElapsed / 0.45, 0, 1);
-    const scale = easeOutBack(t);
-    ctx.save();
-    ctx.translate(this.viewW * 0.5, this.viewH * 0.24);
-    ctx.scale(scale, scale);
-    ctx.rotate(-0.04);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.font = `900 ${clamp(this.viewW * 0.055, 28, 52)}px ${FONT_STACK}`;
-    ctx.strokeStyle = INK;
-    ctx.lineWidth = 10;
-    ctx.lineJoin = 'round';
-    ctx.strokeText('REVEAL! STEAL THE CHICKEN!', 0, 0);
-    ctx.fillStyle = '#fde047';
-    ctx.fillText('REVEAL! STEAL THE CHICKEN!', 0, 0);
-    ctx.restore();
+  _emitHud() {
+    const me = this.players[this.localSide];
+    const opp = this.players[1 - this.localSide];
+    this.onHudUpdate({
+      mode: this.mode,
+      phase: this.phase,
+      timeLeft: this.timeLeft,
+      phaseDuration: this.phaseDuration,
+      scrap: me?.scrap ?? 0,
+      selectedBlock: this.selectedBlock,
+      removeMode: this.removeMode,
+      myKos: me?.kos ?? 0,
+      oppKos: opp?.kos ?? 0,
+      koToWin: VOID_KO_TO_WIN,
+      myWeapon: me?.weapon ?? 'plunger',
+      myWeaponAmmo: me?.ammo ?? Infinity,
+      dashCooldownFrac: clamp((me?.dashCooldown ?? 0) / DASH_COOLDOWN, 0, 1),
+      activeMutator: this.activeMutator,
+      mutatorTimeLeft: this.mutatorTimeLeft,
+      holdingChicken: (me?.carryingChicken ?? -1) >= 0,
+      oppHoldingChicken: (opp?.carryingChicken ?? -1) >= 0,
+      localRole: this.isHost ? 'host' : 'guest',
+    });
   }
 }

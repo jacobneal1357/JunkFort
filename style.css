@@ -927,3 +927,58 @@ body {
     height: 70px;
   }
 }
+
+/* 3D Aim Crosshair (visible during BRAWL) */
+#crosshair {
+  position: fixed;
+  left: 50%;
+  top: 44%;
+  width: 24px;
+  height: 24px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 15;
+}
+
+#crosshair::before,
+#crosshair::after {
+  content: '';
+  position: absolute;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1.5px solid #1b1f3b;
+  border-radius: 2px;
+  box-shadow: 0 1px 4px rgba(27, 31, 59, 0.45);
+}
+
+#crosshair::before {
+  left: 50%;
+  top: 0;
+  width: 4px;
+  height: 100%;
+  transform: translateX(-50%);
+}
+
+#crosshair::after {
+  top: 50%;
+  left: 0;
+  height: 4px;
+  width: 100%;
+  transform: translateY(-50%);
+}
+
+/* Subtle 3D world-projected comic pop texts (BONK!, YEET!, +1!) */
+.jf-pop-text {
+  position: fixed;
+  pointer-events: none;
+  z-index: 18;
+  font-weight: 900;
+  font-size: 20px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  -webkit-text-stroke: 1.6px #1b1f3b;
+  text-shadow: 0 3px 0 #1b1f3b;
+  transform: translate(-50%, -50%);
+  will-change: transform, opacity;
+}
+

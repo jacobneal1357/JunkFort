@@ -449,6 +449,10 @@ ui = new InputUI({
     sfx.unlock();
     engine.triggerDash?.();
   },
+  onJump: () => {
+    sfx.unlock();
+    engine.triggerJump?.();
+  },
 });
 
 // --- Continuous Input Sync Loop (decoupled from engine internals) ---
@@ -456,6 +460,7 @@ function syncInputLoop() {
   if (ui && engine && currentMode !== 'lobby') {
     const move = ui.getMoveVector?.() || { x: 0, y: 0 };
     const aim = ui.getAimVector?.() || { x: 0, y: 0, active: false };
+    const camTurn = Number(ui.getCameraTurn?.() || 0);
     const fireHeld = Boolean(ui.isFireHeld?.());
 
     engine.setInput?.({
@@ -464,6 +469,7 @@ function syncInputLoop() {
       aimX: Number(aim.x || 0),
       aimY: Number(aim.y || 0),
       aimActive: Boolean(aim.active),
+      camTurn,
       fireHeld,
     });
   }
@@ -491,7 +497,14 @@ document.addEventListener(
   { passive: false }
 );
 
-// Direct canvas tap forwarding (Build tap-to-place & Brawl tap-to-aim/fire)
+// Direct 3D canvas drag-to-look + quick tap-to-build/fire!
+let lookPointerId = null;
+let lookStartX = 0;
+let lookStartY = 0;
+let lookLastX = 0;
+let lookLastY = 0;
+let lookMoved = false;
+
 canvas.addEventListener('pointerdown', (e) => {
   sfx.unlock();
   const now = performance.now();
@@ -501,8 +514,41 @@ canvas.addEventListener('pointerdown', (e) => {
   lastPointerDownTime = now;
 
   if (currentMode === 'lobby') return;
-  engine.handleCanvasTap?.(e.clientX, e.clientY);
+  if (lookPointerId === null) {
+    lookPointerId = e.pointerId;
+    lookStartX = lookLastX = e.clientX;
+    lookStartY = lookLastY = e.clientY;
+    lookMoved = false;
+  }
 });
+
+window.addEventListener('pointermove', (e) => {
+  if (lookPointerId !== e.pointerId || currentMode === 'lobby') return;
+  const dx = e.clientX - lookLastX;
+  const dy = e.clientY - lookLastY;
+  lookLastX = e.clientX;
+  lookLastY = e.clientY;
+  if (Math.hypot(e.clientX - lookStartX, e.clientY - lookStartY) > 10) {
+    lookMoved = true;
+  }
+  if (lookMoved) {
+    engine.rotateCamera?.(-dx * 0.0065, dy * 0.004);
+  }
+});
+
+const endLookPointer = (e) => {
+  if (lookPointerId !== e.pointerId) return;
+  const wasTap = !lookMoved;
+  const tx = e.clientX;
+  const ty = e.clientY;
+  lookPointerId = null;
+  lookMoved = false;
+  if (wasTap && currentMode !== 'lobby') {
+    engine.handleCanvasTap?.(tx, ty);
+  }
+};
+window.addEventListener('pointerup', endLookPointer);
+window.addEventListener('pointercancel', endLookPointer);
 
 // Keep canvas sizing crisp on resize / orientation change
 function handleResize() {
