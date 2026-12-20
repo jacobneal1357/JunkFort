@@ -453,15 +453,29 @@ ui = new InputUI({
     sfx.unlock();
     engine.triggerJump?.();
   },
+  onGamepadChange: (connected, id) => {
+    if (connected) {
+      const short = String(id || 'Gamepad').replace(/\(.*?\)/g, '').trim().slice(0, 26) || 'Controller';
+      showToast(`Controller connected: ${short}`, 2800);
+    } else {
+      showToast('Controller disconnected', 2000);
+    }
+  },
 });
 
 // --- Continuous Input Sync Loop (decoupled from engine internals) ---
 function syncInputLoop() {
+  ui?.pollGamepad?.();
   if (ui && engine && currentMode !== 'lobby') {
     const move = ui.getMoveVector?.() || { x: 0, y: 0 };
     const aim = ui.getAimVector?.() || { x: 0, y: 0, active: false };
     const camTurn = Number(ui.getCameraTurn?.() || 0);
+    const camPitch = Number(ui.getCameraPitch?.() || 0);
     const fireHeld = Boolean(ui.isFireHeld?.());
+
+    if (Math.abs(camPitch) > 0.01) {
+      engine.rotateCamera?.(0, camPitch * 0.025);
+    }
 
     engine.setInput?.({
       moveX: Number(move.x || 0),

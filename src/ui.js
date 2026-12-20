@@ -576,6 +576,7 @@ export class InputUI {
     this._onFire = onFire || null;
     this._onDash = onDash || null;
     this._onJump = onJump || null;
+    this._onGamepadChange = typeof arguments[0]?.onGamepadChange === 'function' ? arguments[0].onGamepadChange : null;
 
     this._phase = MATCH_PHASES.LOBBY;
     this._selectedBlock = BLOCK_LIST[0] || 'cardboard';
@@ -593,6 +594,15 @@ export class InputUI {
     this._joyId = null;
     this._joyOrigin = { x: 0, y: 0 };
 
+    // Gamepad state (Xbox / PlayStation / Switch / MFi Bluetooth controllers)
+    this._padMove = { x: 0, y: 0 };
+    this._padTurn = 0;
+    this._padPitch = 0;
+    this._padFireHeld = false;
+    this._padPrevBtns = [];
+    this._padIndex = null;
+    this._padConnected = false;
+
     this._touchFireHeld = false;
     this._fireMode = null;
     this._fireId = null;
@@ -606,6 +616,7 @@ export class InputUI {
       injectStyles();
       this._buildDOM();
       this._bindEvents();
+      this._bindGamepadEvents();
       this.setSelectedBlock(this._selectedBlock);
       this.updateHudState({
         scrap: 10,
@@ -1175,6 +1186,148 @@ export class InputUI {
     }
   }
 
+  _bindGamepadEvents() {
+    if (typeof window === 'undefined') return;
+    this._listen(window, 'gamepadconnected', (e) => {
+      const gp = e.gamepad;
+      if (!gp) return;
+      this._padIndex = gp.index;
+      this._padConnected = true;
+      this._padPrevBtns = [];
+      this._onGamepadChange?.(true, gp.id);
+    });
+    this._listen(window, 'gamepaddisconnected', (e) => {
+      if (this._padIndex === e.gamepad?.index) {
+        this._padIndex = null;
+        this._padConnected = false;
+        this._padMove.x = 0;
+        this._padMove.y = 0;
+        this._padTurn = 0;
+        this._padPitch = 0;
+        this._padFireHeld = false;
+        this._padPrevBtns = [];
+        this._onGamepadChange?.(false, e.gamepad?.id || '');
+      }
+    });
+  }
+
+  _cycleBlock(delta) {
+    const idx = Math.max(0, BLOCK_LIST.indexOf(this._selectedBlock));
+    const nextIdx = (idx + delta + BLOCK_LIST.length) % BLOCK_LIST.length;
+    const nextId = BLOCK_LIST[nextIdx];
+    if (nextId) {
+      this.setSelectedBlock(nextId);
+      this._onBlockSelect?.(nextId);
+    }
+  }
+
+  rumble(durationMs = 70, weakMagnitude = 0.25, strongMagnitude = 0.15) {
+    if (typeof navigator === 'undefined' || !navigator.getGamepads) return;
+    const pads = navigator.getGamepads();
+    const gp = this._padIndex !== null ? pads[this._padIndex] : pads.find((p) => p && p.connected);
+    const act = gp?.vibrationActuator;
+    if (act && typeof act.playEffect === 'function') {
+      try {
+        act.playEffect('dual-rumble', { duration: durationMs, weakMagnitude, strongMagnitude }).catch(() => {});
+      } catch {}
+    }
+  }
+
+  pollGamepad() {
+    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return;
+    const pads = navigator.getGamepads();
+    let gp = this._padIndex !== null ? pads[this._padIndex] : null;
+    if (!gp || !gp.connected) {
+      gp = null;
+      for (let i = 0; i < pads.length; i++) {
+        if (pads[i] && pads[i].connected) {
+          gp = pads[i];
+          this._padIndex = gp.index;
+          if (!this._padConnected) {
+            this._padConnected = true;
+            this._onGamepadChange?.(true, gp.id);
+          }
+          break;
+        }
+      }
+    }
+    if (!gp) {
+      this._padMove.x = 0;
+      this._padMove.y = 0;
+      this._padTurn = 0;
+      this._padPitch = 0;
+      this._padFireHeld = false;
+      return;
+    }
+
+    const deadzone = 0.16;
+    const applyDz = (v) => {
+      const a = Math.abs(v);
+      if (a < deadzone) return 0;
+      return Math.sign(v) * Math.min(1, (a - deadzone) / (1 - deadzone));
+    };
+
+    // Left stick + D-Pad movement
+    let mx = applyDz(gp.axes?.[0] || 0);
+    let my = applyDz(gp.axes?.[1] || 0);
+    const btnDown = (i) => {
+      const b = gp.buttons?.[i];
+      if (!b) return false;
+      return Boolean(b.pressed || (typeof b.value === 'number' && b.value > 0.35));
+    };
+    if (btnDown(14)) mx -= 1; // D-Pad Left
+    if (btnDown(15)) mx += 1; // D-Pad Right
+    if (btnDown(12)) my -= 1; // D-Pad Up
+    if (btnDown(13)) my += 1; // D-Pad Down
+    const mLen = Math.hypot(mx, my);
+    if (mLen > 1) {
+      mx /= mLen;
+      my /= mLen;
+    }
+    this._padMove.x = mx;
+    this._padMove.y = my;
+
+    // Right stick 3D camera yaw/pitch
+    this._padTurn = -applyDz(gp.axes?.[2] || 0);
+    this._padPitch = applyDz(gp.axes?.[3] || 0);
+
+    // Edge-triggered button actions
+    const justPressed = (i) => btnDown(i) && !this._padPrevBtns[i];
+
+    const isBuild = this._phase === MATCH_PHASES.BUILD;
+    const isBrawl = this._phase === MATCH_PHASES.BRAWL;
+    const isReveal = this._phase === MATCH_PHASES.REVEAL;
+
+    if (isBuild) {
+      if (justPressed(0)) { this._onJump?.(); this.rumble(45, 0.2, 0.08); } // A/Cross: Jump
+      if (justPressed(7) || justPressed(3)) { this._onBuildAction?.(); this.rumble(55, 0.3, 0.15); } // RT/R2 or Y: Build
+      if (justPressed(2) || justPressed(6) || justPressed(1)) { this._onRemoveToggle?.(); } // X/B/LT: Dig toggle
+      if (justPressed(5)) this._cycleBlock(1);  // RB/R1: Next block
+      if (justPressed(4)) this._cycleBlock(-1); // LB/L1: Prev block
+      this._padFireHeld = false;
+    } else if (isBrawl || isReveal) {
+      if (justPressed(0)) { this._onJump?.(); this.rumble(45, 0.2, 0.08); } // A/Cross: Jump
+      if (isBrawl && (justPressed(1) || justPressed(2) || justPressed(6))) {
+        this._onDash?.();
+        this.rumble(80, 0.4, 0.2);
+      } // B/X/LT: Dash
+      const fireDown = isBrawl && (btnDown(7) || btnDown(5)); // RT/R2 or RB/R1: Holdable Fire
+      if (fireDown && !this._padFireHeld) {
+        this._onFire?.();
+        this.rumble(50, 0.3, 0.2);
+      }
+      this._padFireHeld = fireDown;
+    } else {
+      this._padFireHeld = false;
+    }
+
+    // Store previous button states
+    const count = gp.buttons?.length || 0;
+    for (let i = 0; i < count; i++) {
+      this._padPrevBtns[i] = btnDown(i);
+    }
+  }
+
   getMoveVector() {
     let kx = 0;
     let ky = 0;
@@ -1183,8 +1336,8 @@ export class InputUI {
     if (this._keys.has('KeyW') || this._keys.has('ArrowUp')) ky -= 1;
     if (this._keys.has('KeyS') || this._keys.has('ArrowDown')) ky += 1;
 
-    let x = this._joyVec.x + kx;
-    let y = this._joyVec.y + ky;
+    let x = this._joyVec.x + this._padMove.x + kx;
+    let y = this._joyVec.y + this._padMove.y + ky;
     const len = Math.hypot(x, y);
     if (len > 1) {
       x /= len;
@@ -1194,10 +1347,14 @@ export class InputUI {
   }
 
   getCameraTurn() {
-    let turn = 0;
+    let turn = this._padTurn;
     if (this._keys.has('KeyQ')) turn += 1;
     if (this._keys.has('KeyE')) turn -= 1;
-    return turn;
+    return Math.max(-1, Math.min(1, turn));
+  }
+
+  getCameraPitch() {
+    return this._padPitch;
   }
 
   getAimVector() {
@@ -1205,7 +1362,7 @@ export class InputUI {
   }
 
   isFireHeld() {
-    return this._phase === MATCH_PHASES.BRAWL && (this._touchFireHeld || this._keyFireHeld);
+    return this._phase === MATCH_PHASES.BRAWL && (this._touchFireHeld || this._keyFireHeld || this._padFireHeld);
   }
 
   setVisible(visible) {
@@ -1222,6 +1379,11 @@ export class InputUI {
   reset() {
     this._keys.clear();
     this._keyFireHeld = false;
+    this._padFireHeld = false;
+    this._padMove.x = 0;
+    this._padMove.y = 0;
+    this._padTurn = 0;
+    this._padPitch = 0;
     if (this._endJoyFn) this._endJoyFn();
     else {
       this._joyVec.x = 0;
