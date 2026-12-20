@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#39b8ff" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>Junk Fort: Chicken Heist</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23ffd23f' stroke='%231b1f3b' stroke-width='4'/%3E%3Cellipse cx='30' cy='38' rx='13' ry='15' fill='%23ffe047' stroke='%231b1f3b' stroke-width='3'/%3E%3Ccircle cx='30' cy='21' r='10' fill='%23ffe047' stroke='%231b1f3b' stroke-width='3'/%3E%3Cpolygon points='39,19 50,23 39,27' fill='%23ff6b35' stroke='%231b1f3b' stroke-width='2.5' stroke-linejoin='round'/%3E%3Ccircle cx='33' cy='19' r='2.5' fill='%231b1f3b'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
+</head>
+<body>
+  <canvas id="game-canvas" aria-label="Junk Fort: Chicken Heist game arena"></canvas>
+
+  <!-- Portrait phone rotation prompt -->
+  <div id="rotate-overlay" role="alert" aria-live="polite">
+    <div class="rotate-card">
+      <div class="rotate-icon-wrap" aria-hidden="true">
+        <svg class="rotate-phone-svg" viewBox="0 0 120 120" width="96" height="96">
+          <defs>
+            <linearGradient id="phoneScreen" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#6ce5ff" />
+              <stop offset="100%" stop-color="#35a7ff" />
+            </linearGradient>
+          </defs>
+          <!-- Curved rotate arrows -->
+          <path d="M22 48 A40 40 0 0 1 60 14" fill="none" stroke="#ffd23f" stroke-width="6" stroke-linecap="round" />
+          <polygon points="62,6 72,16 58,22" fill="#ffd23f" stroke="#1b1f3b" stroke-width="3" stroke-linejoin="round" />
+          <path d="M98 72 A40 40 0 0 1 60 106" fill="none" stroke="#ffd23f" stroke-width="6" stroke-linecap="round" />
+          <polygon points="58,114 48,104 62,98" fill="#ffd23f" stroke="#1b1f3b" stroke-width="3" stroke-linejoin="round" />
+          <!-- Phone body -->
+          <g class="phone-body">
+            <rect x="40" y="24" width="40" height="72" rx="8" fill="#fff8e8" stroke="#1b1f3b" stroke-width="5" />
+            <rect x="45" y="34" width="30" height="48" rx="3" fill="url(#phoneScreen)" stroke="#1b1f3b" stroke-width="2.5" />
+            <circle cx="60" cy="89" r="3" fill="#1b1f3b" />
+            <!-- Tiny chicken icon inside phone screen -->
+            <ellipse cx="60" cy="60" rx="8" ry="10" fill="#ffe047" stroke="#1b1f3b" stroke-width="2" />
+            <circle cx="60" cy="49" r="6" fill="#ffe047" stroke="#1b1f3b" stroke-width="2" />
+            <polygon points="65,49 71,51 65,53" fill="#ff6b35" stroke="#1b1f3b" stroke-width="1.5" stroke-linejoin="round" />
+          </g>
+        </svg>
+      </div>
+      <h2>Rotate your phone to landscape!</h2>
+      <p>Both sky islands need the wide view for maximum chicken chaos.</p>
+    </div>
+  </div>
+
+  <!-- Lobby Screen -->
+  <section id="lobby-screen" aria-label="Game lobby">
+    <button id="btn-lobby-mute" class="icon-btn lobby-mute-btn" type="button" title="Toggle Sound" aria-label="Toggle sound">
+      🔊
+    </button>
+
+    <div class="lobby-card">
+      <div class="logo-wrap">
+        <!-- Cartoon SVG Rubber Chicken Emblem -->
+        <svg class="chicken-emblem" viewBox="0 0 140 120" width="116" height="98" aria-hidden="true">
+          <!-- Sunburst badge -->
+          <circle cx="70" cy="62" r="50" fill="#ffd23f" stroke="#1b1f3b" stroke-width="6" />
+          <circle cx="70" cy="62" r="41" fill="#fff2a6" opacity="0.7" />
+          <!-- Wings -->
+          <ellipse cx="42" cy="74" rx="13" ry="20" transform="rotate(24 42 74)" fill="#ffde3b" stroke="#1b1f3b" stroke-width="4.5" />
+          <ellipse cx="98" cy="74" rx="13" ry="20" transform="rotate(-24 98 74)" fill="#ffde3b" stroke="#1b1f3b" stroke-width="4.5" />
+          <!-- Body -->
+          <path d="M50 96 C46 72, 54 54, 70 54 C86 54, 94 72, 90 96 Z" fill="#ffe44d" stroke="#1b1f3b" stroke-width="5" stroke-linejoin="round" />
+          <!-- Golden Crown / Comb -->
+          <path d="M57 28 C54 14, 66 12, 69 24 C73 10, 86 14, 83 28 Z" fill="#ff4d6d" stroke="#1b1f3b" stroke-width="4.5" stroke-linejoin="round" />
+          <!-- Head -->
+          <circle cx="70" cy="44" r="21" fill="#ffe44d" stroke="#1b1f3b" stroke-width="5" />
+          <!-- Googly Eyes -->
+          <circle cx="62" cy="41" r="7.5" fill="#ffffff" stroke="#1b1f3b" stroke-width="3.5" />
+          <circle cx="63.5" cy="42.5" r="3" fill="#1b1f3b" />
+          <circle cx="78" cy="40" r="8.5" fill="#ffffff" stroke="#1b1f3b" stroke-width="3.5" />
+          <circle cx="76.5" cy="39" r="3.2" fill="#1b1f3b" />
+          <!-- Screaming rubber-chicken beak -->
+          <ellipse cx="70" cy="54" rx="11" ry="7.5" fill="#ff7b29" stroke="#1b1f3b" stroke-width="4" />
+          <ellipse cx="70" cy="55" rx="6.5" ry="4" fill="#9b1b30" />
+          <!-- Pirate bandana knot / heist scarf -->
+          <path d="M53 62 Q70 72 87 62" fill="none" stroke="#ff4d6d" stroke-width="6" stroke-linecap="round" />
+          <!-- Feet peeking -->
+          <path d="M58 96 L52 104 M58 96 L59 105 M82 96 L81 105 M82 96 L88 104" stroke="#ff7b29" stroke-width="5" stroke-linecap="round" />
+          <!-- Sparkles -->
+          <polygon points="22,26 25,33 32,36 25,39 22,46 19,39 12,36 19,33" fill="#ffffff" stroke="#1b1f3b" stroke-width="2.5" stroke-linejoin="round" />
+          <polygon points="118,30 120,35 125,37 120,39 118,44 116,39 111,37 116,35" fill="#ffffff" stroke="#1b1f3b" stroke-width="2.5" stroke-linejoin="round" />
+        </svg>
+
+        <div class="title-stack">
+          <h1 class="game-title">JUNK FORT:<br /><span>CHICKEN HEIST</span></h1>
+          <p class="game-tagline">Build goofy forts. Launch plungers. Steal the golden rubber chicken!</p>
+        </div>
+      </div>
+
+      <!-- Main Lobby Actions -->
+      <div id="lobby-actions" class="lobby-actions">
+        <button id="btn-host" class="btn btn-primary btn-lg" type="button">HOST GAME</button>
+        <button id="btn-join-open" class="btn btn-secondary btn-lg" type="button">JOIN GAME</button>
+        <button id="btn-solo" class="btn btn-accent btn-lg" type="button">PLAY SOLO (VS BOT)</button>
+      </div>
+
+      <!-- Host Panel -->
+      <div id="host-panel" class="sub-panel hidden" aria-live="polite">
+        <div class="panel-label">SHARE THIS ROOM CODE</div>
+        <div id="room-code-display" class="room-code-display">----</div>
+        <div class="panel-row">
+          <button id="btn-copy-link" class="btn btn-secondary" type="button">COPY LINK</button>
+          <button id="btn-host-cancel" class="btn btn-danger" type="button">CANCEL</button>
+        </div>
+        <div id="host-status" class="status-pill">Creating room...</div>
+      </div>
+
+      <!-- Join Panel -->
+      <div id="join-panel" class="sub-panel hidden" aria-live="polite">
+        <div class="panel-label">ENTER 4-LETTER ROOM CODE</div>
+        <input
+          id="room-code-input"
+          class="code-input"
+          type="text"
+          maxlength="4"
+          autocapitalize="characters"
+          autocomplete="off"
+          autocorrect="off"
+          spellcheck="false"
+          placeholder="ABCD"
+          aria-label="Room code"
+        />
+        <div class="panel-row">
+          <button id="btn-join-submit" class="btn btn-primary" type="button">JOIN</button>
+          <button id="btn-join-cancel" class="btn btn-danger" type="button">BACK</button>
+        </div>
+        <div id="join-status" class="status-pill">Ready to connect!</div>
+      </div>
+
+      <div id="lobby-toast" class="lobby-toast hidden" role="status" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <!-- Active Match HUD -->
+  <div id="hud-layer" class="hidden" aria-live="polite">
+    <div class="hud-top">
+      <div class="hud-group hud-left">
+        <div class="hud-chip hud-phase-chip">
+          <span id="hud-phase">BUILD</span>
+        </div>
+        <div class="hud-chip hud-timer-chip">
+          <span aria-hidden="true">⏱</span>
+          <span id="hud-timer">45</span>
+        </div>
+        <div class="hud-chip hud-scrap-chip" title="Scrap">
+          <span aria-hidden="true">🔩</span>
+          <span id="hud-scrap">10</span>
+        </div>
+      </div>
+
+      <div class="hud-group hud-center">
+        <div class="hud-score-board">
+          <span class="score-side score-me">YOU <strong id="hud-my-kos">0</strong></span>
+          <span class="score-divider">⚡</span>
+          <span class="score-side score-opp"><strong id="hud-opp-kos">0</strong> FOE</span>
+        </div>
+        <div id="hud-mutator" class="hud-chip hud-mutator-chip hidden">LOW GRAVITY</div>
+      </div>
+
+      <div class="hud-group hud-right">
+        <div class="hud-chip hud-weapon-chip">
+          <span id="hud-weapon">PLUNGER ∞</span>
+        </div>
+        <div id="hud-conn" class="hud-chip hud-conn-chip" title="Connection status">SOLO</div>
+        <button id="btn-mute" class="icon-btn hud-icon-btn" type="button" title="Toggle Sound" aria-label="Toggle sound">
+          🔊
+        </button>
+        <button id="btn-leave" class="icon-btn hud-icon-btn btn-leave" type="button" title="Leave Match" aria-label="Leave match">
+          ✕
+        </button>
+      </div>
+    </div>
+
+    <div id="comic-banner" class="comic-banner hidden" role="status" aria-live="assertive">
+      <div id="banner-title" class="banner-title">BRAWL!</div>
+      <div id="banner-sub" class="banner-sub">Steal the golden rubber chicken!</div>
+    </div>
+  </div>
+
+  <!-- Touch & Desktop Action Controls mount container (populated by InputUI) -->
+  <div id="game-controls" class="hidden"></div>
+
+  <!-- Game Over Screen -->
+  <section id="gameover-screen" class="hidden" aria-label="Match over">
+    <div class="gameover-card">
+      <div id="gameover-title" class="gameover-title">VICTORY!</div>
+      <div id="gameover-reason" class="gameover-reason">Golden Chicken Escaped!</div>
+      <div id="gameover-stats" class="gameover-stats"></div>
+      <div class="gameover-actions">
+        <button id="btn-rematch" class="btn btn-primary btn-lg" type="button">REMATCH</button>
+        <button id="btn-gameover-lobby" class="btn btn-secondary btn-lg" type="button">LOBBY</button>
+      </div>
+      <div id="rematch-status" class="status-pill hidden" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
